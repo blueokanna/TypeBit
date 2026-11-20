@@ -29,7 +29,7 @@ let link = parse_link(
 match link {
     typebit::links::DownloadLink::BitTorrent(m) => {
         println!("torrent: {}", m.name.as_deref().unwrap_or("<unnamed>"));
-        for tr in &m.announce_list {
+        for tr in &m.trackers {
             println!("tracker: {tr}");
         }
     }
@@ -162,7 +162,7 @@ for url in engine.trackers(&hash).unwrap_or_default() {
 ## 7. 完整示例程序
 
 ```sh
-cargo run --example parse_links              # 每种链接格式，现场演示
+cargo run --example parse_links -- 'ipns://docs.ipfs.tech/'
 cargo run --example minimal_host             # 内存 Host 驱动真实引擎
 cargo run --example ffi_demo --features ffi  # C ABI 端到端
 ```

@@ -14,6 +14,8 @@ pub enum HashKind {
     Sha1,
     /// v2: Merkle root of the 16 KiB block SHA-256s (BEP-52).
     Sha256Merkle,
+    /// v2 piece-layer node, padded to this many block leaves.
+    Sha256PieceLayer(u32),
 }
 
 impl From<TorrentKind> for HashKind {
@@ -62,7 +64,7 @@ pub fn verify_piece(kind: HashKind, len: u32, data: &[u8], expect: &[u8]) -> boo
     }
     match kind {
         HashKind::Sha1 => expect.len() == 20 && crate::crypto::Sha1::digest(data) == expect[..20],
-        HashKind::Sha256Merkle => {
+        HashKind::Sha256Merkle | HashKind::Sha256PieceLayer(_) => {
             if expect.len() != 32 {
                 return false;
             }
@@ -70,7 +72,13 @@ pub fn verify_piece(kind: HashKind, len: u32, data: &[u8], expect: &[u8]) -> boo
                 .chunks(crate::consts::BLOCK_LEN as usize)
                 .map(crate::crypto::Sha256::digest)
                 .collect();
-            crate::metainfo::merkle_root(&blocks) == expect[..32]
+            let width = match kind {
+                HashKind::Sha256PieceLayer(n) => n as usize,
+                _ => blocks.len().next_power_of_two(),
+            };
+            width.is_power_of_two()
+                && width >= blocks.len()
+                && crate::metainfo::padded_root(blocks, width, [0; 32]) == expect[..32]
         }
     }
 }
@@ -228,7 +236,9 @@ mod tests {
             .chunks(crate::consts::BLOCK_LEN as usize)
             .map(crate::crypto::Sha256::digest)
             .collect();
-        let root = crate::metainfo::merkle_root(&blocks);
+        let left = crate::crypto::Sha256::digest2(&blocks[0], &blocks[1]);
+        let right = crate::crypto::Sha256::digest2(&blocks[2], &[0; 32]);
+        let root = crate::crypto::Sha256::digest2(&left, &right);
         assert!(verify_piece(
             HashKind::Sha256Merkle,
             data.len() as u32,

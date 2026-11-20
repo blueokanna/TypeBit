@@ -1,6 +1,6 @@
 //! Magnet URI parsing (BEP-9 / BEP-53).
 //!
-//! Supports `urn:btih` (v1), `urn:btmh` (v2 multihash), `urn:sha1`,
+//! Supports `urn:btih` (v1), `urn:btmh` (v2 multihash),
 //! `dn`, repeated `tr`, `x.pe`, `ws` and `as` fields, with percent-decoding.
 
 use crate::error::{Error, Result};
@@ -14,6 +14,8 @@ use alloc::vec::Vec;
 pub struct Magnet {
     /// Info hash (either v1 or v2).
     pub info_hash: Option<InfoHash>,
+    /// Additional `btih` in a hybrid magnet whose selected swarm is v2.
+    pub hybrid_v1: Option<InfoHash>,
     /// Display name.
     pub name: Option<String>,
     /// Tracker announce URLs.
@@ -29,8 +31,13 @@ pub struct Magnet {
 impl Magnet {
     /// Parse a magnet URI string.
     pub fn parse(uri: &str) -> Result<Magnet> {
-        let rest = uri.strip_prefix("magnet:?").ok_or(Error::Magnet)?;
+        let (scheme, rest) = uri.split_once(":?").ok_or(Error::Magnet)?;
+        if !scheme.eq_ignore_ascii_case("magnet") || uri.len() > 64 * 1024 {
+            return Err(Error::Magnet);
+        }
         let mut m = Magnet::default();
+        let mut v1 = None;
+        let mut v2 = None;
         for part in rest.split('&') {
             if part.is_empty() {
                 continue;
@@ -41,25 +48,25 @@ impl Magnet {
             };
             match k {
                 "xt" => {
-                    let v = String::from_utf8_lossy(&percent_decode(v)).into_owned();
+                    let v = String::from_utf8_lossy(&percent_decode(v)).to_ascii_lowercase();
                     if let Some(h) = v.strip_prefix("urn:btih:") {
-                        if h.len() == 32 {
-                            // base32 sha1 (rare)
-                            if let Some(hh) = base32_decode_sha1(h) {
-                                m.info_hash = Some(InfoHash::v1(hh));
-                            }
-                        } else {
-                            if let Ok(h) = InfoHash::from_hex(h) {
-                                m.info_hash = Some(h);
-                            }
+                        let hash = match h.len() {
+                            32 => base32_decode_sha1(h).map(InfoHash::v1),
+                            40 => InfoHash::from_hex(h).ok(),
+                            _ => None,
+                        }
+                        .ok_or(Error::Magnet)?;
+                        if v1.replace(hash).is_some_and(|old| old != hash) {
+                            return Err(Error::Magnet);
                         }
                     } else if let Some(h) = v.strip_prefix("urn:btmh:") {
-                        if let Ok(h) = InfoHash::from_multihash(h) {
-                            m.info_hash = Some(h);
-                        }
-                    } else if let Some(h) = v.strip_prefix("urn:sha1:") {
-                        if let Some(hh) = base32_decode_sha1(h) {
-                            m.info_hash = Some(InfoHash::v1(hh));
+                        let hash = h
+                            .strip_prefix("1220")
+                            .filter(|s| s.len() == 64)
+                            .and_then(|h| InfoHash::from_hex(h).ok())
+                            .ok_or(Error::Magnet)?;
+                        if v2.replace(hash).is_some_and(|old| old != hash) {
+                            return Err(Error::Magnet);
                         }
                     }
                 }
@@ -82,6 +89,10 @@ impl Magnet {
                 _ => {}
             }
         }
+        m.info_hash = v2.or(v1);
+        if v2.is_some() {
+            m.hybrid_v1 = v1;
+        }
         if m.info_hash.is_none() {
             return Err(Error::Magnet);
         }
@@ -101,6 +112,10 @@ impl Magnet {
                 s.push_str(&h.to_hex());
             }
         }
+        if let Some(v1) = self.hybrid_v1.filter(InfoHash::is_v1) {
+            s.push_str("&xt=urn:btih:");
+            s.push_str(&v1.to_hex());
+        }
         if let Some(n) = &self.name {
             s.push_str("&dn=");
             s.push_str(&percent_encode(n.as_bytes()));
@@ -108,6 +123,20 @@ impl Magnet {
         for t in &self.trackers {
             s.push_str("&tr=");
             s.push_str(&percent_encode(t.as_bytes()));
+        }
+        for p in &self.peers {
+            let addr = match p {
+                NetAddr::V4(ip, port) => format!("{}:{port}", core::net::Ipv4Addr::from(*ip)),
+                NetAddr::V6(ip, port) => format!("[{}]:{port}", core::net::Ipv6Addr::from(*ip)),
+            };
+            s.push_str("&x.pe=");
+            s.push_str(&percent_encode(addr.as_bytes()));
+        }
+        for (key, values) in [("&ws=", &self.web_seeds), ("&as=", &self.sources)] {
+            for v in values {
+                s.push_str(key);
+                s.push_str(&percent_encode(v.as_bytes()));
+            }
         }
         s
     }
@@ -161,70 +190,22 @@ pub fn percent_encode(b: &[u8]) -> String {
 }
 
 fn parse_endpoint(s: &str) -> Option<NetAddr> {
-    // forms: ipv4:port, [ipv6]:port, host:port (host resolved by caller)
-    if let Some(rest) = s.strip_prefix('[') {
-        if let Some(idx) = rest.find(']') {
-            let ip = &rest[..idx];
-            let port: u16 = rest[idx + 1..].trim_start_matches(':').parse().ok()?;
-            let mut bytes = [0u8; 16];
-            if parse_ipv6(ip, &mut bytes) {
-                return Some(NetAddr::V6(bytes, port));
-            }
-        }
-    }
-    let (ip, port) = s.rsplit_once(':')?;
-    let port: u16 = port.parse().ok()?;
-    let mut parts = ip.split('.');
-    let a: u8 = parts.next()?.parse().ok()?;
-    let b: u8 = parts.next()?.parse().ok()?;
-    let c: u8 = parts.next()?.parse().ok()?;
-    let d: u8 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
+    let addr = s.parse::<core::net::SocketAddr>().ok()?;
+    if addr.port() == 0 {
         return None;
     }
-    Some(NetAddr::V4([a, b, c, d], port))
-}
-
-fn parse_ipv6(s: &str, out: &mut [u8; 16]) -> bool {
-    // minimal IPv6 parser (full groups, no compression) — enough for magnet x.pe
-    let groups: Vec<&str> = s.split(':').collect();
-    if groups.len() != 8 {
-        return false;
-    }
-    for (i, g) in groups.iter().enumerate() {
-        let v = match u16::from_str_radix(g, 16) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        out[i * 2] = (v >> 8) as u8;
-        out[i * 2 + 1] = v as u8;
-    }
-    true
+    Some(match addr {
+        core::net::SocketAddr::V4(a) => NetAddr::V4(a.ip().octets(), a.port()),
+        core::net::SocketAddr::V6(a) => NetAddr::V6(a.ip().octets(), a.port()),
+    })
 }
 
 /// Base32 decode into a 20-byte SHA-1 hash (RFC 4648, no padding).
 fn base32_decode_sha1(s: &str) -> Option<[u8; 20]> {
-    const ALPH: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut bits: u32 = 0;
-    let mut nbits: u32 = 0;
-    let mut out = [0u8; 20];
-    let mut idx = 0usize;
-    for &c in s.as_bytes() {
-        let v = ALPH.iter().position(|&a| a == c)? as u32;
-        bits = (bits << 5) | v;
-        nbits += 5;
-        if nbits >= 8 {
-            nbits -= 8;
-            if idx < 20 {
-                out[idx] = (bits >> nbits) as u8;
-                idx += 1;
-            }
-        }
-    }
-    if idx != 20 {
+    if s.len() != 32 || s.contains('=') {
         return None;
     }
-    Some(out)
+    crate::crypto::base32_decode(s)?.try_into().ok()
 }
 
 #[cfg(test)]
@@ -243,6 +224,16 @@ mod tests {
         );
         assert_eq!(m.name.as_deref(), Some("test+file"));
         assert_eq!(m.trackers.len(), 1);
+    }
+
+    #[test]
+    fn hybrid_hash_selection_and_sources_survive_round_trip() {
+        let uri = format!("MAGNET:?xt=URN:BTMH:1220{}&xt=urn:btih:{}&x.pe=%5B2001:db8::1%5D:6881&ws=https%3A%2F%2Fexample.org%2Fx&as=http%3A%2F%2Fexample.org%2Fy", "23".repeat(32), "A".repeat(32));
+        let magnet = Magnet::parse(&uri).unwrap();
+        assert!(magnet.info_hash.unwrap().is_v2());
+        assert_eq!(magnet.peers.len(), 1);
+        assert_eq!(magnet, Magnet::parse(&magnet.to_uri()).unwrap());
+        assert!(Magnet::parse(&format!("magnet:?xt=urn:sha1:{}", "A".repeat(32))).is_err());
     }
 
     #[test]

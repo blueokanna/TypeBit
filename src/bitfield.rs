@@ -35,6 +35,16 @@ impl Bitfield {
         self.len == 0
     }
 
+    /// Change the width while preserving every announced piece. New bits are clear.
+    pub(crate) fn resize_preserving_set(&mut self, len: u32) -> Result<()> {
+        if len < self.len && self.last_set().is_some_and(|piece| piece >= len) {
+            return Err(Error::Protocol);
+        }
+        self.words.resize((len as usize).div_ceil(64), 0);
+        self.len = len;
+        Ok(())
+    }
+
     /// Number of set bits.
     pub fn count(&self) -> u32 {
         self.count

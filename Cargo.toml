@@ -5,12 +5,12 @@ edition = "2021"
 rust-version = "1.95"
 license-file = "LICENSE"
 authors = ["blueokanna, HyphenTeam"]
-description = "A no_std BitTorrent v1/v2 engine core (DHT, PEX, LSD, uTP, web seeds, trackers, SOCKS5) with provable-download receipts and a semantic utility scheduler; unified link parser for eD2k/Xunlei/IPFS/Kad/netdisk (parsing only)."
+description = "A no_std BitTorrent v1/v2 engine with std adapters for IPFS/UnixFS via Kubo and direct HTTP(S)/FTP transfers via curl."
 homepage = "https://github.com/blueokanna/TypeBit"
 repository = "https://github.com/blueokanna/TypeBit"
 documentation = "https://docs.rs/typebit"
 readme = "README.md"
-keywords = ["bittorrent", "p2p", "dht", "ed2k", "torrent"]
+keywords = ["bittorrent", "p2p", "dht", "ipfs", "torrent"]
 categories = [
     "network-programming",
     "cryptography",
@@ -18,7 +18,14 @@ categories = [
 ]
 include = [
     "src/**",
+    "tests/qbittorrent.rs",
+    "tests/public_swarm.py",
+    "tests/stun_behavior.py",
+    "tests/transfers.rs",
+    "tests/kubo_network.py",
+    "tests/direct_sources.py",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE",
     "docs/**",
     "examples/**",
@@ -30,16 +37,18 @@ name = "typebit"
 path = "src/lib.rs"
 
 [dependencies]
-nextjson = { version = "0.1", default-features = false, features = ["derive"] }
-rustbinary = { version = "0.1.8", default-features = false }
+nextjson = { version = "0.1.5", default-features = false, features = [
+    "derive",
+] }
+rustbinary = { version = "0.1.10", default-features = false }
 tzcraft = { version = "0.1.2", default-features = false }
-courierust = { version = "1.0.9", default-features = false }
+courierust = { version = "1.1.3", default-features = false }
 socket2 = { version = "0.6.5", optional = true }
 
 [features]
 default = ["simd"]
 simd = []
-std = ["nextjson/std", "tzcraft/std", "courierust/std", "socket2"]
+std = ["tzcraft/std", "courierust/std", "socket2"]
 ffi = ["std"]
 
 [[bench]]

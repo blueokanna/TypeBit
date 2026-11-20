@@ -54,6 +54,8 @@ pub struct TokenBucket {
     policy: BurstPolicy,
     /// Last refill timestamp (ms).
     last: u64,
+    /// Remainder of rate × milliseconds, in thousandths of a byte.
+    fraction: u64,
 }
 
 impl TokenBucket {
@@ -76,6 +78,7 @@ impl TokenBucket {
             rate_bps,
             policy,
             last: now,
+            fraction: 0,
         }
     }
 
@@ -86,6 +89,8 @@ impl TokenBucket {
         self.capacity = burst_capacity(rate_bps, self.policy);
         self.tokens = cmp::min(self.tokens, self.capacity);
         self.rate_bps = rate_bps;
+        self.last = now;
+        self.fraction = 0;
     }
 
     /// The configured rate (bytes/second; 0 = unlimited).
@@ -129,8 +134,15 @@ impl TokenBucket {
             return;
         }
         let dt = now - self.last;
-        let add = dt.saturating_mul(self.rate_bps) / 1000;
-        self.tokens = cmp::min(self.capacity, self.tokens.saturating_add(add));
+        let amount = dt
+            .saturating_mul(self.rate_bps)
+            .saturating_add(self.fraction);
+        self.tokens = self.capacity.min(self.tokens.saturating_add(amount / 1000));
+        self.fraction = if self.tokens == self.capacity {
+            0
+        } else {
+            amount % 1000
+        };
         self.last = now;
     }
 }
@@ -170,6 +182,16 @@ fn burst_capacity(rate_bps: u64, policy: BurstPolicy) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_refills_accumulate_at_one_byte_per_second() {
+        let mut bucket = TokenBucket::new(1, 0);
+        bucket.consume(u64::MAX, 0);
+        for ms in 1..1000 {
+            assert_eq!(bucket.available(ms), 0);
+        }
+        assert_eq!(bucket.consume(1, 1000), 1);
+    }
 
     #[test]
     fn unlimited_always_serves() {

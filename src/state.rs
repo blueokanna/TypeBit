@@ -35,6 +35,9 @@ pub struct TorrentState {
     /// metadata after a restart.
     #[njson(default)]
     pub info_raw: Vec<u8>,
+    /// BEP-52 piece hashes indexed by their authenticated file root.
+    #[njson(default)]
+    pub piece_layers: Vec<([u8; 32], Vec<[u8; 32]>)>,
 }
 
 /// Whole-session state.
@@ -44,7 +47,7 @@ pub struct SessionState {
     pub version: u32,
     /// Torrents.
     pub torrents: Vec<TorrentState>,
-    /// DHT nodes to re-bootstrap from (compact 26-byte entries).
+    /// Bootstrap contacts, 26 bytes for IPv4 or 38 bytes for IPv6.
     pub dht_nodes: Vec<Vec<u8>>,
     /// Node identity secret (Ed25519 seed, 32 bytes) used to sign
     /// proof-of-download receipts.
@@ -95,6 +98,7 @@ mod tests {
                 download_limit_bps: 1_000_000,
                 reputation: vec![1, 2, 3],
                 info_raw: vec![4, 5, 6],
+                piece_layers: Vec::new(),
             }],
             dht_nodes: vec![vec![2u8; 26]],
             node_secret: vec![7u8; 32],

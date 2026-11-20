@@ -8,8 +8,7 @@
 [![no_std](https://img.shields.io/badge/no__std-%E2%9C%93-brightgreen)](#no_std-single-crate)
 [![License](https://img.shields.io/badge/license-PolyForm%20Perimeter%201.0.0-orange)](LICENSE)
 
-**One `no_std` engine core. Every link format it can parse, every byte
-hash-verified, and on BitTorrent — actual research-grade swarm work.**
+**A `no_std` BitTorrent engine with piece verification, selective downloads and seeding.**
 
 TypeBit is a download-engine **core** — a library, not a GUI. You bind it
 into your Android (Kotlin), iOS (Swift), desktop, or embedded product and
@@ -17,8 +16,8 @@ implement one interface: [`Host`](https://docs.rs/typebit/latest/typebit/trait.H
 Everything else (piece picking, DHT, receipts, rate limiting, anti-leech)
 lives behind that seam.
 
-- `no_std + alloc`, zero `unsafe` outside the optional FFI bridge
-- dependency tree is **exactly four crates deep** — all of them ours
+- `no_std + alloc` core with optional hardware-accelerated SHA-1 and C FFI
+- Four direct core dependencies, plus `socket2` with the `std` feature
 - one crate, no workspace ritual
 - `#![warn(missing_docs)]`, full docs.rs coverage, CI-gated `-D warnings`
 
@@ -33,22 +32,50 @@ lives behind that seam.
 
 | Protocol | Spec | Status |
 |---|---|---|
-| Metainfo v1 / v2 / hybrid | BEP-3 / BEP-52 | ✅ piece-verified (SHA-1 / SHA-256) |
+| Metainfo v1 / v2 / hybrid | BEP-3 / BEP-52 | SHA-1 for v1 pieces, SHA-256 Merkle verification for v2. Hybrid files use the v2 swarm and hashes. |
 | Peer wire + Fast extension | BEP-6 | ✅ |
 | DHT (Kademlia) | BEP-5 | ✅ routing table, KRPC, lookups, peer store |
 | PEX | BEP-11 | ✅ |
-| Metadata exchange | BEP-9 | ✅ magnet → full metainfo |
-| Web seeds | BEP-19 | ✅ range-fenced, SOCKS-aware |
+| Metadata exchange | BEP-9 / BEP-52 | Exchanges the `info` dictionary and authenticates peer-supplied v2 piece layers against each file root. |
+| Private torrents | BEP-27 | Uses one tracker at a time after metadata identifies the torrent as private. Disables DHT, PEX and LSD for that torrent. |
+| Web seeds | BEP-19 | Fetches byte ranges for pieces contained in one file. Cross-file v1 pieces use peers. |
 | LSD (local discovery) | BEP-14 | ✅ multicast, IPv4 + IPv6 |
 | uTP | BEP-29 | ✅ LEDBAT congestion control |
-| UDP trackers | BEP-15 | ✅ |
-| Magnet / `btmh` | BEP-9 / BEP-53 | ✅ |
-| SOCKS5 proxy | RFC 1928/1929 | ✅ Tor/I2P, zero DNS leaks |
+| UDP trackers | BEP-15 | Announce replies decode compact IPv4 or IPv6 peers using the tracker's address family. |
+| Magnet / `btmh` | BEP-9 / BEP-52 | Downloads from v1 and v2 magnets. Hybrid links with both hashes select v2. A `btih`-only link uses v1. |
+| SOCKS5 proxy | RFC 1928/1929 | Outbound peer connections and HTTP tracker requests |
 | NAT-PMP / UPnP IGD | RFC 6886 / UPnP | ✅ |
 
-Plus a unified link parser ([`links::parse_link`](https://docs.rs/typebit/latest/typebit/links/fn.parse_link.html)):
-`magnet:`, `ed2k://`, `thunder://`, `qqdl://`, `flashget://`, `ipfs://`,
-`ipns://`, `kad://`, plain HTTP(S)/FTP, and Baidu/Xunlei Netdisk shares.
+### Client interoperability
+
+Tested on Windows with a local HTTP tracker and IPv4 loopback. For the seven TCP transfers below, qBittorrent 5.1.4 (libtorrent 2.0.11) dialed TypeBit. The libtorrent 1.2.20 build passed the three v1 TCP transfers. TypeBit also dialed Transmission 4.0.6 (38c164933e) and passed the same three v1 TCP cases. With qBittorrent restricted to uTP, private v1 `.torrent` files transferred in both directions.
+Each transfer uses a deterministic 196,731-byte payload in seven 32 KiB pieces (the last piece is short).
+
+| Transfer | Input to TypeBit | Verified at destination |
+|---|---|---|
+| TypeBit → qBittorrent | Private v1 `.torrent` and an existing file | File bytes and SHA-256 |
+| qBittorrent → TypeBit | Private v1 `.torrent` | File bytes, SHA-256 and all seven piece hashes |
+| qBittorrent → TypeBit | Public v1 magnet | BEP-9 metadata, file bytes, SHA-256 and all seven piece hashes |
+| TypeBit → qBittorrent | Private v2 `.torrent` with piece layers and an existing file | File bytes and SHA-256, including the short final block |
+| qBittorrent → TypeBit | Private v2 `.torrent` with piece layers | File bytes, SHA-256 and all seven piece hashes |
+| TypeBit ↔ qBittorrent | Public v2 magnet, seven pieces | Each receiver started with only the magnet and obtained the file from the other client. Both 196,731-byte payloads matched. |
+| TypeBit ↔ qBittorrent | Private single-file hybrid `.torrent` with piece layers, via the v2 swarm | File bytes and SHA-256 in both directions, plus all seven piece hashes on TypeBit |
+
+On a private IPv4 address assigned to the same machine, TypeBit also dialed BitComet 2.23 and sent two 196,731-byte files. After each download, BitComet seeded the file to a fresh TypeBit receiver. The first receiver started from a private v1 `.torrent`, the second from a public v1 magnet. Both files matched byte for byte, by SHA-256 and by all seven piece hashes.
+
+To reproduce the interoperability tests in PowerShell, set the paths to the `qt6_lt20` build, Transmission and BitComet. With libtorrent 1.2, select `v1_bidirectional_and_magnet` before `--`. [qBittorrent 5.1.4 downloads](https://sourceforge.net/projects/qbittorrent/files/qbittorrent-win32/qbittorrent-5.1.4/)
+
+```powershell
+$env:TYPEBIT_QBITTORRENT = 'C:\Program Files\qBittorrent\qbittorrent.exe'
+$env:TYPEBIT_TRANSMISSION = 'C:\Program Files\Transmission\transmission-daemon.exe'
+$env:TYPEBIT_BITCOMET = 'C:\Program Files\BitComet\BitComet.exe'
+$env:TYPEBIT_TEST_IPV4 = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4Address.IPAddress
+cargo test --locked --features std --test qbittorrent -- --ignored --skip comparison --nocapture --test-threads=1
+```
+
+BitComet 2.23 downloaded 32 MiB from two TypeBit seeds in three byte-checked runs when the seeds dialed BitComet. In the reverse dialing arrangement, BitComet announced but neither seed observed a handshake in 180 seconds. The performance report also records Debian and Ubuntu public swarm results, UDP mapping probes and two outbound uTP simulations. Transfers between two real endpoint-dependent NATs remain unmeasured. [Measurements and reproduction commands](docs/performance.md)
+
+`links::parse_link` accepts magnets, `ipfs://`, `ipns://`, direct HTTP(S)/FTP files and Thunder, QQDL or FlashGet wrappers around a supported target. [Formats and runtime requirements](docs/wiki/Supported-Formats.md)
 
 ## The parts that are actually hard
 
@@ -59,10 +86,8 @@ Plus a unified link parser ([`links::parse_link`](https://docs.rs/typebit/latest
   block accountability (blame weighted by who supplied the bad blocks),
   peer-id fingerprinting, per-subnet connection quotas, and a persistent
   reputation store that remembers a leecher across sessions.
-- **Provable download receipts** — after a verified download, produce an
-  Ed25519-signed receipt binding
-  `content_root · range · epoch · node_id · bytes`. A third party can verify
-  that a node actually obtained *and held* data. Not claimed. Held.
+- **Download receipts** bind the content root, byte range, time window and byte count
+  to the node's Ed25519 signature. A verifier can authenticate this statement.
 - **Multi-core verification** — a piece-hash pool spreads SHA across cores,
   with a zero-thread inline fallback for `no_std`. One code path, two
   execution strategies.
@@ -118,7 +143,7 @@ let hash = engine.add_magnet(
 )?;
 engine.start(&hash)?;
 
-// Drive it from a timer — on your thread, never blocking for long.
+// Call tick on a thread suitable for the host's network and disk I/O.
 loop {
     engine.tick()?;
     for ev in engine.take_events() {
@@ -136,6 +161,13 @@ the engine drives everything else. See
 in-memory implementation, and the
 [Wiki](https://github.com/blueokanna/TypeBit/wiki) for the full walkthrough.
 
+For inbound TCP, bind `StdHost::listen_tcp` before constructing the engine and pass
+the bound port to `EngineConfig::listen_port`. `Engine::recheck` hashes existing
+payload files and rebuilds the verified piece map. To persist a download, call
+`flush_cache()?` before `save_state()`. Re-add the torrent or magnet and apply
+`restore_torrent` on restart. If the files changed outside the engine, run `recheck`
+before starting the torrent.
+
 ## Features
 
 | Feature | What you get |
@@ -147,7 +179,7 @@ in-memory implementation, and the
 ## Examples
 
 ```sh
-cargo run --example parse_links              # parse all 10 link formats
+cargo run --example parse_links -- 'ipns://docs.ipfs.tech/'
 cargo run --example minimal_host             # full in-memory Host + engine lifecycle
 cargo run --example ffi_demo --features ffi  # drive the engine via the C ABI
 ```
@@ -157,7 +189,7 @@ cargo run --example ffi_demo --features ffi  # drive the engine via the C ABI
 ## Engine lifecycle
 
 ```
-add_torrent / add_magnet  →  start(hash)  →  tick() × N  →  save_state()
+add_torrent / add_magnet  →  start(hash)  →  tick() × N  →  flush_cache()?  →  save_state()
                                                  │
         on_inbound_connection / take_events ◄───┘
 ```
@@ -169,35 +201,24 @@ add_torrent / add_magnet  →  start(hash)  →  tick() × N  →  save_state()
 - `tick()` drives every session, DHT, UDP socket, port mapper, web seed,
   uTP socket and the verify pool. Call it on a timer (~100–500 ms).
 - `take_events()` drains `EngineEvent`s — add this to your event loop.
-- `save_state()` / `load_state()` persist verified pieces, file priorities,
-  speed limits and reputation across restarts.
+- `load_state()` restores the DHT table and node identity. `restore_torrent()` restores each re-added task's verified pieces, priorities, speed limits and reputation. Incomplete pieces are downloaded again.
 
 ## Trackers & DHT
 
-- Sessions merge the torrent's announce list, `SessionConfig::trackers`
-  and — when the torrent carries none — the built-in
-  [`trackerlist::DEFAULT_TRACKERS`](https://docs.rs/typebit/latest/typebit/trackerlist/constant.DEFAULT_TRACKERS.html).
+- Public torrents merge their announce list with `SessionConfig::trackers` and, when enabled, built-in fallback trackers. Private `.torrent` files use their own tracker list.
   Refresh the community list at runtime from `consts::TRACKERS_LIST_URL`
   via `tracker::parse_tracker_list` into `SessionConfig::trackers`.
-- Announcements round-robin with a failure penalty (3 consecutive failures
-  park a tracker until one succeeds).
+- Public torrents rotate trackers. Private torrents keep their current tracker until it fails, then disconnect its peers before switching.
 - DHT boots from the well-known permanent routers, keeps a real peer store,
   re-announces on a timer, and degrades gracefully if UDP dies.
 
 ---
 
-## Honest limitations (read this)
+## Sharing files over IPFS
 
-- **Baidu / Xunlei Netdisk** are authenticated services. TypeBit parses and
-  models the share links, but will *not* magically download them — your host
-  has to inject a session (cookies) and drive the vendor API.
-- **eD2k** needs the eMule network to actually download. TypeBit gives you
-  the file identity (MD4/AICH) and a verified-download pipeline; the
-  Kademlia transport is a roadmap item.
-- **IPFS** content is fetched through an HTTP gateway (`ipfs.io`, your
-  node, …); bitswap is not implemented yet.
-- This is a *core*. No UI, no tracker database, no torrent search, no
-  coffee.
+With `std`, `transfer::Kubo` connects to a local Kubo daemon. `add` imports a file or directory into UnixFS and recursively pins its Merkle DAG. Share the returned `ipfs://<CID>`. `provide` queues a provider announcement, and `find_providers` checks the routing system. Keep the daemon online to serve blocks over Bitswap. A second node can `pin` the same CID to keep serving the file independently.
+
+Use `read_file` for a byte stream, `get` for a directory tree and `export_car` for its blocks and links. To share the same files with BitTorrent peers, load their `.torrent`, recheck the payload and start the torrent session. Each network uses its own content identifier. [Setup and verification](docs/wiki/Supported-Formats.md)
 
 ---
 
@@ -209,7 +230,8 @@ src/
   bencode.rs   dependency-free bencode codec with depth/size limits
   metainfo.rs  v1/v2/hybrid torrent parsing + per-piece layout/verification
   magnet.rs    magnet URI (BEP-9/53)
-  links.rs     unified parser: magnet/ed2k/thunder/qqdl/flashget/ipfs/kad/http
+  links.rs     transfer URI parsing and direct-file identities
+  transfer.rs  std adapters for local Kubo and curl
   wire.rs      peer-wire codec (BEP-6/9/10/11) with frame limits
   dht.rs       Kademlia routing table + KRPC + lookups + peer store
   tracker.rs   HTTP + UDP (BEP-15) tracker clients

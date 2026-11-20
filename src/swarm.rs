@@ -49,6 +49,8 @@ pub struct Peer {
     pub peer_interested: bool,
     /// Their piece availability (empty if have_all/have_none).
     pub have: Bitfield,
+    /// A wire bitfield received before metadata fixes its padded byte width.
+    pub(crate) pending_bitfield: bool,
     /// `have_all` received (fast extension).
     pub have_all: bool,
     /// `have_none` received.
@@ -65,9 +67,11 @@ pub struct Peer {
     pub fast: bool,
     /// Supports DHT.
     pub supports_dht: bool,
+    /// Whether we already queried the DHT endpoint advertised over this connection.
+    pub(crate) dht_port_probed: bool,
     /// Supports v2 (BEP-52).
     pub supports_v2: bool,
-    /// Bytes received total.
+    /// Payload bytes contributed to verified pieces.
     pub down_total: u64,
     /// Bytes sent total.
     pub up_total: u64,
@@ -121,6 +125,8 @@ pub struct Peer {
     pub invalid_requests: u32,
     /// Outgoing byte buffer (engine drains via host).
     pub out: Vec<u8>,
+    /// Remaining bytes of our inbound handshake reply, flushed before peer messages.
+    pub(crate) handshake_reply_remaining: usize,
     /// Incoming message stream.
     pub msgs: MessageStream,
     /// Handshake prefix buffer.
@@ -161,6 +167,7 @@ impl Peer {
             peer_choking: true,
             peer_interested: false,
             have: Bitfield::new(piece_count),
+            pending_bitfield: false,
             have_all: false,
             have_none: false,
             ext: None,
@@ -169,6 +176,7 @@ impl Peer {
             is_seed: false,
             fast: false,
             supports_dht: false,
+            dht_port_probed: false,
             supports_v2: false,
             down_total: 0,
             up_total: 0,
@@ -193,6 +201,7 @@ impl Peer {
             spurious_cancels: 0,
             invalid_requests: 0,
             out: Vec::with_capacity(16 * 1024),
+            handshake_reply_remaining: 0,
             msgs: MessageStream::new(),
             handshake_buf: Vec::new(),
             source,

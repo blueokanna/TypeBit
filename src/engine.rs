@@ -160,14 +160,19 @@ pub struct Engine<H: Host> {
     /// Resolved DHT bootstrap seed endpoints (cached — DNS is never repeated
     /// once it succeeds, so a slow resolver cannot stall the engine loop).
     dht_seeds: Vec<NetAddr>,
-    /// Hostnames still being resolved asynchronously (for DHT bootstrap).
-    dht_seed_pending: Vec<(String, u16)>,
+    /// DHT routers using the host's polling resolver.
+    dht_dns_poll: Vec<(String, u16)>,
+    next_dns_poll: u64,
     /// Last time async DHT seed resolution was (re-)kicked (ms).
     dht_resolve_kicked_at: u64,
+    dht_unresolved_since: Option<u64>,
     /// Whether the "no DHT router resolvable" notice was already emitted.
     dht_no_seed_emitted: bool,
     /// Connections still establishing (outbound).
     connecting: Vec<ConnId>,
+    /// TCP probes paired with pending outbound uTP handles. None means the
+    /// TCP attempt already failed while the UDP path is still viable.
+    tcp_probes: BTreeMap<ConnId, Option<ConnId>>,
     /// Inbound connections whose handshake has not revealed an infohash.
     inbound: BTreeMap<ConnId, InboundPeer>,
     /// Active SOCKS5 handshakes on outbound connections (proxy mode only).
@@ -182,6 +187,8 @@ pub struct Engine<H: Host> {
     global_up: TokenBucket,
     /// Global download rate bucket.
     global_down: TokenBucket,
+    last_download_turn: Option<InfoHash>,
+    last_upload_turn: Option<ConnId>,
     /// Port mapping (NAT-PMP / UPnP IGD), when enabled.
     portmap: Option<PortMapManager>,
     /// Last reported port-map phase (for change events).
@@ -233,6 +240,7 @@ pub struct Engine<H: Host> {
 struct InboundPeer {
     addr: NetAddr,
     buf: Vec<u8>,
+    deadline: u64,
 }
 
 impl<H: Host> Engine<H> {
@@ -324,10 +332,13 @@ impl<H: Host> Engine<H> {
             udp_failed: false,
             last_bootstrap_at: 0,
             dht_seeds: Vec::new(),
-            dht_seed_pending: Vec::new(),
+            dht_dns_poll: Vec::new(),
+            next_dns_poll: 0,
             dht_resolve_kicked_at: 0,
+            dht_unresolved_since: None,
             dht_no_seed_emitted: false,
             connecting: Vec::new(),
+            tcp_probes: BTreeMap::new(),
             inbound: BTreeMap::new(),
             socks: BTreeMap::new(),
             socks_target: BTreeMap::new(),
@@ -335,6 +346,8 @@ impl<H: Host> Engine<H> {
             last_cache_flush: 0,
             global_up,
             global_down,
+            last_download_turn: None,
+            last_upload_turn: None,
             portmap,
             last_pm_phase: PortMapPhase::Idle,
             lsd: crate::lsd::LsdScheduler::new(lsd_cookie, now, lsd_interval),
@@ -447,47 +460,51 @@ impl<H: Host> Engine<H> {
     /// the blocking resolver, bounded to the bootstrapping path only.
     fn collect_dht_seeds(&mut self, now: u64) {
         let resolved = self.host.take_resolved_hosts();
-        for (host, port, addr) in resolved {
+        for (_, _, addr) in resolved {
             if !self.dht_seeds.contains(&addr) {
                 self.dht_seeds.push(addr);
             }
-            self.dht_seed_pending
-                .retain(|(h, p)| *h != host || *p != port);
+        }
+        if self.dht_seeds.is_empty()
+            && (self.dht_resolve_kicked_at == 0
+                || now.saturating_sub(self.dht_resolve_kicked_at) >= BOOTSTRAP_RETRY_MS)
+        {
+            self.dht_resolve_kicked_at = now.max(1);
+            self.dht_unresolved_since.get_or_insert(now);
+            for (host, port) in crate::consts::DHT_BOOTSTRAP {
+                if !self.host.resolve_host_async(host, *port)
+                    && !self
+                        .dht_dns_poll
+                        .iter()
+                        .any(|(h, p)| h == host && p == port)
+                {
+                    self.dht_dns_poll.push((String::from(*host), *port));
+                }
+            }
+        }
+        if !self.dht_dns_poll.is_empty() && now >= self.next_dns_poll {
+            self.next_dns_poll = now.saturating_add(100);
+            self.dht_dns_poll
+                .retain(|(host, port)| match self.host.poll_resolve(host, *port) {
+                    Err(Error::WouldBlock) => true,
+                    Ok(addrs) => {
+                        for addr in addrs {
+                            if !self.dht_seeds.contains(&addr) {
+                                self.dht_seeds.push(addr);
+                            }
+                        }
+                        false
+                    }
+                    Err(_) => false,
+                });
         }
         if !self.dht_seeds.is_empty() {
             self.dht_no_seed_emitted = false;
-            return;
-        }
-        if now.saturating_sub(self.dht_resolve_kicked_at) >= BOOTSTRAP_RETRY_MS {
-            self.dht_resolve_kicked_at = now;
-            let mut any_async = false;
-            for (host, port) in crate::consts::DHT_BOOTSTRAP {
-                if self
-                    .dht_seed_pending
-                    .iter()
-                    .any(|(h, p)| h == *host && *p == *port)
-                {
-                    continue;
-                }
-                if self.host.resolve_host_async(host, *port) {
-                    any_async = true;
-                    self.dht_seed_pending.push((String::from(*host), *port));
-                }
-            }
-            if !any_async {
-                for (host, port) in crate::consts::DHT_BOOTSTRAP {
-                    if let Some(a) = self.host.resolve_host(host, *port) {
-                        if !self.dht_seeds.contains(&a) {
-                            self.dht_seeds.push(a);
-                        }
-                    }
-                }
-            }
+            self.dht_unresolved_since = None;
         }
     }
 
-    /// Ensure the DHT has seeds to query, then ping them. Never blocks the
-    /// engine loop: DNS runs on the host's async resolver (or once, cached).
+    /// Resolve bootstrap routers and request contacts with `find_node`.
     fn bootstrap_dht(&mut self, now: u64) {
         self.last_bootstrap_at = now;
         self.collect_dht_seeds(now);
@@ -498,8 +515,9 @@ impl<H: Host> Engine<H> {
             dht.bootstrap(&self.dht_seeds, now);
             self.dht_no_seed_emitted = false;
         } else if !self.dht_no_seed_emitted
-            && self.dht_resolve_kicked_at != 0
-            && now.saturating_sub(self.dht_resolve_kicked_at) > 10_000
+            && self
+                .dht_unresolved_since
+                .is_some_and(|start| now.saturating_sub(start) >= 10_000)
         {
             self.dht_no_seed_emitted = true;
             self.host.log(
@@ -559,11 +577,11 @@ impl<H: Host> Engine<H> {
             dht: self.dht.as_mut(),
             events: &mut self.events,
         };
-        if let Some(mut s) = self.sessions.remove(hash) {
-            s.stop(&mut ctx);
-        } else {
-            return Err(Error::NotFound);
-        }
+        self.sessions
+            .get_mut(hash)
+            .ok_or(Error::NotFound)?
+            .stop(&mut ctx)?;
+        self.sessions.remove(hash);
         let conns: Vec<ConnId> = self
             .conn_owner
             .iter()
@@ -571,13 +589,33 @@ impl<H: Host> Engine<H> {
             .map(|(c, _)| *c)
             .collect();
         for c in conns {
+            self.close_probe(c);
             self.socks.remove(&c);
             self.socks_target.remove(&c);
             self.connect_deadline.remove(&c);
-            self.host.tcp_close(c);
+            self.stream_close(c);
             self.conn_owner.remove(&c);
         }
         Ok(())
+    }
+
+    /// Synchronously verify existing files and return the number of matching pieces.
+    /// Running sessions pause during disk I/O and resume after a successful scan.
+    /// A host must implement `disk_open_read`. `WouldBlock` means outstanding hash jobs must finish first.
+    pub fn recheck(&mut self, hash: &InfoHash) -> Result<u32> {
+        let now = self.host.now_ms();
+        self.sessions
+            .get_mut(hash)
+            .ok_or(Error::NotFound)?
+            .recheck(&mut SessionCtx {
+                host: &mut self.host,
+                cache: &mut self.cache,
+                peer_id: self.peer_id,
+                port: self.cfg.listen_port,
+                now,
+                dht: self.dht.as_mut(),
+                events: &mut self.events,
+            })
     }
 
     /// Progress of a torrent (0..=1).
@@ -601,12 +639,11 @@ impl<H: Host> Engine<H> {
             .unwrap_or(0)
     }
 
-    /// Whether a torrent has completed.
+    /// Whether all selected pieces are verified, including when paused or stopped.
     pub fn is_complete(&self, hash: &InfoHash) -> bool {
         self.sessions
             .get(hash)
-            .map(|s| s.status == crate::session::SessionStatus::Seeding)
-            .unwrap_or(false)
+            .is_some_and(TorrentSession::selection_complete)
     }
 
     // ---------- task management ----------
@@ -716,8 +753,8 @@ impl<H: Host> Engine<H> {
     }
 
     /// Restore persisted per-torrent state onto an already re-added session
-    /// (verified/partial pieces, file priorities, per-task rate limits).
-    /// The host re-adds torrents first (`add_torrent`), then calls this for
+    /// (verified pieces, file priorities, per-task rate limits and reputation).
+    /// The host re-adds torrents or magnets first, then calls this for
     /// each entry of a previously saved [`crate::state::SessionState`].
     pub fn restore_torrent(
         &mut self,
@@ -725,6 +762,26 @@ impl<H: Host> Engine<H> {
         st: &crate::state::TorrentState,
     ) -> Result<()> {
         let now = self.host.now_ms();
+        if st.info_hash != hash.as_bytes() {
+            return Err(Error::HashMismatch);
+        }
+        let s = self.sessions.get(hash).ok_or(Error::NotFound)?;
+        if s.status != crate::session::SessionStatus::Stopped
+            && s.status != crate::session::SessionStatus::Paused
+        {
+            return Err(Error::InvalidInput);
+        }
+        if s.torrent.is_none() && !st.info_raw.is_empty() {
+            let layers = st
+                .piece_layers
+                .iter()
+                .map(|(root, hashes)| (InfoHash::v2(*root), hashes.clone()))
+                .collect();
+            self.install_parsed_metadata(
+                hash,
+                crate::metainfo::Torrent::from_info_and_layers(&st.info_raw, layers, Some(*hash))?,
+            )?;
+        }
         let s = self.sessions.get_mut(hash).ok_or(Error::NotFound)?;
         s.apply_saved_state(
             &st.have,
@@ -734,19 +791,30 @@ impl<H: Host> Engine<H> {
             st.download_limit_bps,
             &st.reputation,
             now,
-        )
+        )?;
+        if st.paused {
+            s.status = crate::session::SessionStatus::Paused;
+        }
+        Ok(())
     }
 
     /// Install previously-fetched metadata into a magnet session. This is
     /// the persistence path: the bridge stores the raw info dict when the
-    /// metadata arrives and re-installs it on restart, so a magnet NEVER has
-    /// to re-fetch metadata (qBittorrent parity). Idempotent — a session
-    /// that already has metadata is left untouched.
+    /// metadata arrives and re-installs it on restart. For multi-piece v2
+    /// files use `restore_torrent` with the saved piece layers.
     pub fn install_metadata(&mut self, hash: &InfoHash, info_raw: &[u8]) -> Result<()> {
         if info_raw.is_empty() {
             return Err(Error::InvalidInput);
         }
-        let t = crate::metainfo::Torrent::from_info(info_raw)?;
+        let t = crate::metainfo::Torrent::from_info_and_layers(info_raw, Vec::new(), Some(*hash))?;
+        self.install_parsed_metadata(hash, t)
+    }
+
+    fn install_parsed_metadata(
+        &mut self,
+        hash: &InfoHash,
+        t: crate::metainfo::Torrent,
+    ) -> Result<()> {
         if t.info_hash != *hash {
             return Err(Error::HashMismatch);
         }
@@ -789,20 +857,18 @@ impl<H: Host> Engine<H> {
 
     /// Feed a completed inbound TCP connection.
     pub fn on_inbound_connection(&mut self, conn: ConnId, addr: NetAddr) {
-        if self.cfg.proxy.is_some() {
-            self.host.tcp_close(conn);
-            return;
-        }
         // connection flood bounds (global + per-IP)
-        let total = self.conn_owner.len() + self.connecting.len() + self.inbound.len();
-        if total >= self.cfg.global_max_connections
+        let total = self.open_connections();
+        if self.cfg.proxy.is_some()
+            || total >= self.cfg.global_max_connections
             || self.ip_count(&addr) >= self.cfg.max_connections_per_ip
+            || self.inbound.len() >= Self::MAX_INBOUND
         {
-            self.host.tcp_close(conn);
-            return;
-        }
-        if self.inbound.len() >= Self::MAX_INBOUND {
-            self.host.tcp_close(conn);
+            if crate::utp::is_utp_handle(conn) {
+                self.utp.discard(conn);
+            } else {
+                self.host.tcp_close(conn);
+            }
             return;
         }
         self.inbound.insert(
@@ -810,6 +876,10 @@ impl<H: Host> Engine<H> {
             InboundPeer {
                 addr,
                 buf: Vec::new(),
+                deadline: self
+                    .host
+                    .now_ms()
+                    .saturating_add(self.cfg.connect_timeout_ms),
             },
         );
     }
@@ -835,6 +905,7 @@ impl<H: Host> Engine<H> {
             for p in s.peers.values() {
                 if Self::ip_key(&p.addr) == key {
                     n += 1;
+                    n += u32::from(self.tcp_probes.get(&p.id).is_some_and(Option::is_some));
                 }
             }
         }
@@ -855,9 +926,9 @@ impl<H: Host> Engine<H> {
             self.udp_open = true;
             // LSD (BEP-14) needs multicast membership so LAN announces
             // reach us; failure to join is best-effort (still announce out).
-            let _ = self.host.udp_join_multicast(crate::lsd::LSD_GROUP_V4);
-            let _ = self.host.udp_join_multicast(crate::lsd::LSD_GROUP_V6);
             if self.cfg.lsd_enabled {
+                let _ = self.host.udp_join_multicast(crate::lsd::LSD_GROUP_V4);
+                let _ = self.host.udp_join_multicast(crate::lsd::LSD_GROUP_V6);
                 // BEP-14 datagrams arrive on the FIXED multicast port 6771,
                 // but the shared UDP socket is bound to the BT listen port
                 // and can NEVER receive them — LSD must listen on 6771 too.
@@ -937,6 +1008,13 @@ impl<H: Host> Engine<H> {
     /// Advance the whole engine. Call on a fixed cadence.
     pub fn tick(&mut self) -> Result<()> {
         let now = self.host.now_ms();
+        for _ in 0..16 {
+            match self.host.tcp_accept() {
+                Ok((conn, addr)) => self.on_inbound_connection(conn, addr),
+                Err(Error::WouldBlock | Error::NotSupported) => break,
+                Err(err) => return Err(err),
+            }
+        }
         self.start_udp_if_needed(now);
         let stale: Vec<ConnId> = self
             .conn_owner
@@ -950,11 +1028,12 @@ impl<H: Host> Engine<H> {
             .map(|(c, _)| *c)
             .collect();
         for c in stale {
+            self.close_probe(c);
             self.socks.remove(&c);
             self.socks_target.remove(&c);
             self.connect_deadline.remove(&c);
             self.conn_owner.remove(&c);
-            self.host.tcp_close(c);
+            self.stream_close(c);
         }
         if let Some(pm) = self.portmap.as_mut() {
             if pm.status().phase == PortMapPhase::Idle {
@@ -987,14 +1066,7 @@ impl<H: Host> Engine<H> {
         //   * download — the engine refills ONE shared per-tick budget on
         //     the disk cache, and every session's `fill_pipeline` draws
         //     from the same counter (no per-session slice, no waste).
-        let _up_avail = self.global_up.available(now);
-        // DRAIN the global download bucket into the shared per-tick budget:
-        // `consume(u64::MAX)` hands out every available token and zeroes the
-        // bucket, so the next tick refills exactly `rate × dt` — the bucket
-        // is the rate authority and the budget cannot silently regenerate to
-        // full capacity every tick (which would have made the global
-        // download limit a no-op).
-        let down_budget = self.global_down.consume(u64::MAX, now);
+        let down_budget = self.global_down.available(now);
         self.cache.set_tick_down_budget(down_budget);
         for s in self.sessions.values_mut() {
             if s.is_active() {
@@ -1005,25 +1077,11 @@ impl<H: Host> Engine<H> {
                 s.tick_down_remaining = 0;
             }
         }
-        self.drive_tcp(now);
         self.drive_udp(now);
-        if self.udp_open {
-            let now_us = now.saturating_mul(1000);
-            self.utp.tick(&mut self.host, now_us);
-            for (conn, addr) in self.utp.take_accepted() {
-                self.inbound.insert(
-                    conn,
-                    InboundPeer {
-                        addr,
-                        buf: Vec::new(),
-                    },
-                );
-            }
-            for conn in self.utp.take_reaped() {
-                let was_connecting = self.connecting.contains(&conn);
-                self.cleanup_utp_conn(conn, now, was_connecting);
-            }
+        for (conn, addr) in self.utp.take_accepted() {
+            self.on_inbound_connection(conn, addr);
         }
+        self.drive_tcp(now);
         let dht_refresh_ready = self
             .dht
             .as_ref()
@@ -1066,22 +1124,31 @@ impl<H: Host> Engine<H> {
                 }
             }
         }
-        self.collect_dht_seeds(now);
+        let had_seeds = !self.dht_seeds.is_empty();
+        if self.dht.is_some() {
+            self.collect_dht_seeds(now);
+        }
         let needs_bootstrap = self
             .dht
             .as_ref()
             .map(|d| {
                 d.table().real_size() < DHT_REBOOTSTRAP_THRESHOLD
-                    && now.saturating_sub(self.last_bootstrap_at) >= BOOTSTRAP_RETRY_MS
+                    && ((!had_seeds && !self.dht_seeds.is_empty())
+                        || now.saturating_sub(self.last_bootstrap_at) >= BOOTSTRAP_RETRY_MS)
             })
             .unwrap_or(false);
         if needs_bootstrap {
             self.bootstrap_dht(now);
         }
         self.pump_http_jobs(now);
-        let hashes: Vec<InfoHash> = self.sessions.keys().copied().collect();
+        let mut hashes: Vec<InfoHash> = self.sessions.keys().copied().collect();
+        if let Some(last) = self.last_download_turn {
+            let start = hashes.partition_point(|h| *h <= last);
+            hashes.rotate_left(start);
+        }
         for h in hashes {
             self.drive_connect_queue(h, now);
+            let budget = self.cache.tick_down_budget();
             let mut ctx = SessionCtx {
                 host: &mut self.host,
                 cache: &mut self.cache,
@@ -1094,7 +1161,45 @@ impl<H: Host> Engine<H> {
             if let Some(s) = self.sessions.get_mut(&h) {
                 s.tick(&mut ctx);
             }
+            if self.cache.tick_down_budget() < budget {
+                self.last_download_turn = Some(h);
+            }
         }
+        // Transmit after piece selection. A newly freed request slot can
+        // send its replacement in the same tick as the arriving block.
+        let mut writable: Vec<_> = self
+            .conn_owner
+            .iter()
+            .filter_map(|(&conn, &hash)| {
+                if self.connect_deadline.contains_key(&conn) || self.socks.contains_key(&conn) {
+                    return None;
+                }
+                self.sessions
+                    .get(&hash)?
+                    .peers
+                    .get(&conn)
+                    .filter(|p| !p.out.is_empty())
+                    .map(|_| (conn, hash))
+            })
+            .collect();
+        if let Some(last) = self.last_upload_turn {
+            let start = writable.partition_point(|(conn, _)| *conn <= last);
+            writable.rotate_left(start);
+        }
+        for (conn, hash) in writable {
+            if self.flush_connection(conn, hash, now) != 0 {
+                self.last_upload_turn = Some(conn);
+            }
+        }
+        if self.udp_open {
+            self.utp.tick(&mut self.host, now.saturating_mul(1000));
+            for conn in self.utp.take_reaped() {
+                let was_connecting = self.connecting.contains(&conn);
+                self.cleanup_utp_conn(conn, now, was_connecting);
+            }
+        }
+        self.global_down
+            .consume(down_budget - self.cache.tick_down_budget(), now);
         let pending: Vec<(InfoHash, u32, Vec<u8>)> = self
             .sessions
             .iter_mut()
@@ -1105,6 +1210,7 @@ impl<H: Host> Engine<H> {
                     .map(move |(p, b)| (h, p, b))
             })
             .collect();
+        let mut io_result = Ok(());
         if !pending.is_empty() {
             let mut ctx = SessionCtx {
                 host: &mut self.host,
@@ -1125,11 +1231,11 @@ impl<H: Host> Engine<H> {
                         }
                         // job could not be built → fall through to inline
                         let (ok, data) = s.verify_inline(piece, buf);
-                        let _ = s.on_verified(piece, ok, data, &mut ctx);
+                        io_result = io_result.and(s.on_verified(piece, ok, data, &mut ctx));
                         continue;
                     }
                     let (ok, data) = s.verify_inline(piece, buf);
-                    let _ = s.on_verified(piece, ok, data, &mut ctx);
+                    io_result = io_result.and(s.on_verified(piece, ok, data, &mut ctx));
                 }
             }
         }
@@ -1145,14 +1251,16 @@ impl<H: Host> Engine<H> {
                     events: &mut self.events,
                 };
                 if let Some(s) = self.sessions.get_mut(&res.torrent) {
-                    let _ = s.on_verified(res.piece, res.ok, res.data, &mut ctx);
+                    io_result = io_result.and(s.on_verified(res.piece, res.ok, res.data, &mut ctx));
                 }
             }
         }
         if now.saturating_sub(self.last_cache_flush) >= 1_000 {
-            let _ = self
-                .cache
-                .flush_bounded(&mut self.host, CACHE_FLUSH_BUDGET_BYTES);
+            io_result = io_result.and(
+                self.cache
+                    .flush_bounded(&mut self.host, CACHE_FLUSH_BUDGET_BYTES)
+                    .map(|_| ()),
+            );
             self.last_cache_flush = now;
         }
         // LSD (BEP-14): announce one active torrent to the LAN per minute.
@@ -1161,25 +1269,53 @@ impl<H: Host> Engine<H> {
             self.events
                 .push(EngineEvent::DhtNodeCount(dht.table().size()));
         }
-        Ok(())
+        io_result
     }
 
     fn drive_connect_queue(&mut self, hash: InfoHash, now: u64) {
+        let Some(s) = self.sessions.get(&hash) else {
+            return;
+        };
+        if s.connect_queue.is_empty()
+            || !s.is_active()
+            || s.peers.len() >= s.cfg.max_peers as usize
+            || self.open_connections() >= self.cfg.global_max_connections
+        {
+            return;
+        }
         let queued: Vec<(NetAddr, DiscoverySource)> = self
             .sessions
             .get_mut(&hash)
+            .filter(|s| s.is_active())
             .map(|s| s.take_connect_queue())
             .unwrap_or_default();
         let proxy = self.cfg.proxy.clone();
-        for (addr, source) in queued {
-            let total = self.conn_owner.len() + self.connecting.len() + self.inbound.len();
-            if total >= self.cfg.global_max_connections {
+        let mut candidates = queued.into_iter();
+        while let Some((addr, source)) = candidates.next() {
+            if self.open_connections() >= self.cfg.global_max_connections
+                || self.sessions[&hash].peers.len() >= self.sessions[&hash].cfg.max_peers as usize
+            {
+                let pending = &mut self.sessions.get_mut(&hash).unwrap().connect_queue;
+                pending.push((addr, source));
+                pending.extend(candidates);
+                break;
+            }
+            // Some clients accept one pending handshake per source IP. Let
+            // its first swarm handshake finish before dialing it for another.
+            let handshaking = self.sessions.values().any(|s| {
+                s.peers
+                    .values()
+                    .any(|p| p.addr == addr && p.phase == crate::swarm::PeerPhase::Handshake)
+            });
+            if handshaking || self.ip_count(&addr) >= self.cfg.max_connections_per_ip {
+                self.sessions
+                    .get_mut(&hash)
+                    .unwrap()
+                    .connect_queue
+                    .push((addr, source));
                 continue;
             }
-            if self.ip_count(&addr) >= self.cfg.max_connections_per_ip {
-                continue;
-            }
-            if !self.cfg.proxy.is_some() && self.udp_open {
+            if self.cfg.proxy.is_none() && self.udp_open {
                 let conn = self.utp.connect(addr, now.saturating_mul(1000));
                 self.conn_owner.insert(conn, hash);
                 self.connecting.push(conn);
@@ -1223,6 +1359,11 @@ impl<H: Host> Engine<H> {
                 if let Some(s) = self.sessions.get_mut(&hash) {
                     s.attach_peer(conn, addr, true, source, &mut ctx);
                 }
+            } else if let Some(s) = self.sessions.get_mut(&hash) {
+                s.monitor.record_failure(
+                    Some(source),
+                    crate::monitoring::FailureCategory::Unreachable,
+                );
             }
         }
     }
@@ -1280,6 +1421,7 @@ impl<H: Host> Engine<H> {
             };
             if crate::utp::is_utp_handle(conn) {
                 if self.utp.is_connected(conn) {
+                    self.close_probe(conn);
                     self.connect_deadline.remove(&conn);
                     let mut ctx = SessionCtx {
                         host: &mut self.host,
@@ -1302,6 +1444,10 @@ impl<H: Host> Engine<H> {
                     if now > deadline {
                         self.connect_deadline.remove(&conn);
                         self.cleanup_utp_conn(conn, now, true); // TCP fallback
+                    } else if let Some(tcp) = self.probe_tcp(conn, hash, now) {
+                        self.utp.discard(conn);
+                        self.connect_deadline.remove(&conn);
+                        self.replace_pending_transport(hash, conn, tcp, now);
                     } else {
                         still_connecting.push(conn);
                     }
@@ -1331,7 +1477,7 @@ impl<H: Host> Engine<H> {
                         if let Some(s) = self.sessions.get_mut(&hash) {
                             s.drop_peer(
                                 conn,
-                                crate::monitoring::FailureCategory::Unreachable,
+                                crate::monitoring::FailureCategory::Timeout,
                                 &mut ctx,
                             );
                         }
@@ -1389,7 +1535,7 @@ impl<H: Host> Engine<H> {
                 }
             }
         }
-        self.connecting = still_connecting;
+        self.connecting.extend(still_connecting);
         self.pump_socks(now);
 
         let conns: Vec<ConnId> = self.conn_owner.keys().copied().collect();
@@ -1398,7 +1544,7 @@ impl<H: Host> Engine<H> {
                 Some(h) => *h,
                 None => continue,
             };
-            if self.socks.contains_key(&conn) {
+            if self.socks.contains_key(&conn) || self.connect_deadline.contains_key(&conn) {
                 continue;
             }
             self.pump_connection(conn, hash, now);
@@ -1500,9 +1646,28 @@ impl<H: Host> Engine<H> {
         }
     }
 
-    /// Read available data for one session-owned connection, dispatch, and
-    /// flush its out buffer.
+    /// Read available data for one session-owned connection and dispatch it.
     fn pump_connection(&mut self, conn: ConnId, hash: InfoHash, now: u64) {
+        if self.sessions[&hash].peers.get(&conn).is_some_and(|p| {
+            p.phase == crate::swarm::PeerPhase::Handshake
+                && now.saturating_sub(p.connected_at) > self.cfg.connect_timeout_ms
+        }) {
+            let mut ctx = SessionCtx {
+                host: &mut self.host,
+                cache: &mut self.cache,
+                peer_id: self.peer_id,
+                port: self.cfg.listen_port,
+                now,
+                dht: self.dht.as_mut(),
+                events: &mut self.events,
+            };
+            self.sessions.get_mut(&hash).unwrap().drop_peer(
+                conn,
+                crate::monitoring::FailureCategory::Timeout,
+                &mut ctx,
+            );
+            return;
+        }
         let mut recv_buf = [0u8; 16 * 1024];
         loop {
             match self.stream_recv(conn, &mut recv_buf) {
@@ -1517,7 +1682,16 @@ impl<H: Host> Engine<H> {
                         events: &mut self.events,
                     };
                     if let Some(s) = self.sessions.get_mut(&hash) {
-                        s.drop_peer(conn, crate::monitoring::FailureCategory::Timeout, &mut ctx);
+                        let category = if s
+                            .peers
+                            .get(&conn)
+                            .is_some_and(|p| p.phase == crate::swarm::PeerPhase::Handshake)
+                        {
+                            crate::monitoring::FailureCategory::Unreachable
+                        } else {
+                            crate::monitoring::FailureCategory::Closed
+                        };
+                        s.drop_peer(conn, category, &mut ctx);
                     }
                     return;
                 }
@@ -1536,9 +1710,6 @@ impl<H: Host> Engine<H> {
                     }
                 }
                 Err(Error::WouldBlock) => break,
-                Err(Error::NotFound) => {
-                    break;
-                }
                 Err(_) => {
                     let mut ctx = SessionCtx {
                         host: &mut self.host,
@@ -1550,114 +1721,106 @@ impl<H: Host> Engine<H> {
                         events: &mut self.events,
                     };
                     if let Some(s) = self.sessions.get_mut(&hash) {
-                        s.drop_peer(conn, crate::monitoring::FailureCategory::Timeout, &mut ctx);
+                        s.drop_peer(
+                            conn,
+                            crate::monitoring::FailureCategory::Unreachable,
+                            &mut ctx,
+                        );
                     }
                     return;
                 }
             }
         }
-        let out_len = {
-            let s = match self.sessions.get(&hash) {
-                Some(s) => s,
-                None => return,
-            };
-            s.peers.get(&conn).map(|p| p.out.len()).unwrap_or(0)
-        };
-        if out_len > 0 {
-            loop {
-                let allowance = {
-                    let s = match self.sessions.get_mut(&hash) {
-                        Some(s) => s,
-                        None => break,
-                    };
-                    let own = s.upload_limit.available(now);
-                    let share = core::cmp::min(s.tick_up_allowance, own);
-                    core::cmp::min(share, self.global_up.available(now))
+    }
+
+    fn flush_connection(&mut self, conn: ConnId, hash: InfoHash, now: u64) -> usize {
+        let mut sent = 0;
+        loop {
+            let allowance = {
+                let s = match self.sessions.get_mut(&hash) {
+                    Some(s) => s,
+                    None => break,
                 };
-                if allowance == 0 {
+                let own = s.upload_limit.available(now);
+                let share = core::cmp::min(s.tick_up_allowance, own);
+                core::cmp::min(share, self.global_up.available(now))
+            };
+            if allowance == 0 {
+                break;
+            }
+            let (result, requested) = {
+                let s = match self.sessions.get(&hash) {
+                    Some(s) => s,
+                    None => break,
+                };
+                let p = match s.peers.get(&conn) {
+                    Some(p) => p,
+                    None => break,
+                };
+                // Some clients switch their read callback after the handshake.
+                // Flush our inbound reply before batching availability and extensions.
+                let end = if p.handshake_reply_remaining == 0 {
+                    p.out.len()
+                } else {
+                    p.handshake_reply_remaining
+                };
+                if sent == end {
                     break;
                 }
-                let chunk = {
-                    let s = match self.sessions.get_mut(&hash) {
-                        Some(s) => s,
-                        None => break,
-                    };
-                    let p = match s.peers.get_mut(&conn) {
-                        Some(p) => p,
-                        None => break,
-                    };
-                    if p.out.is_empty() {
-                        break;
-                    }
-                    let take = core::cmp::min(p.out.len(), 16 * 1024);
-                    let (head, _) = p.out.split_at(take);
-                    let chunk = head.to_vec();
-                    p.out.drain(..take);
-                    chunk
+                let take = (end - sent).min(allowance.min(64 * 1024) as usize);
+                let chunk = &p.out[sent..sent + take];
+                let result = if crate::utp::is_utp_handle(conn) {
+                    self.utp.send(conn, chunk)
+                } else {
+                    self.host.tcp_send(conn, chunk)
                 };
-                let want = core::cmp::min(chunk.len(), allowance as usize);
-                match self.stream_send(conn, &chunk[..want]) {
-                    Ok(n) => {
-                        if let Some(s) = self.sessions.get_mut(&hash) {
-                            s.tick_up_allowance = s.tick_up_allowance.saturating_sub(n as u64);
-                            s.upload_limit.consume(n as u64, now);
-                        }
-                        self.global_up.consume(n as u64, now);
-                        if n < chunk.len() {
-                            let rest = chunk[n..].to_vec();
-                            if let Some(s) = self.sessions.get_mut(&hash) {
-                                if let Some(p) = s.peers.get_mut(&conn) {
-                                    let mut r = rest;
-                                    r.append(&mut p.out);
-                                    p.out = r;
-                                }
-                            }
-                            break;
-                        }
+                (result, take)
+            };
+            match result {
+                Ok(n) => {
+                    sent += n;
+                    if let Some(s) = self.sessions.get_mut(&hash) {
+                        s.tick_up_allowance = s.tick_up_allowance.saturating_sub(n as u64);
+                        s.upload_limit.consume(n as u64, now);
                     }
-                    Err(Error::WouldBlock) => {
-                        let rest = chunk[..want].to_vec();
-                        if let Some(s) = self.sessions.get_mut(&hash) {
-                            if let Some(p) = s.peers.get_mut(&conn) {
-                                let mut r = rest;
-                                r.append(&mut p.out);
-                                p.out = r;
-                            }
-                        }
+                    self.global_up.consume(n as u64, now);
+                    if n < requested {
                         break;
                     }
-                    Err(Error::NotFound) => {
-                        if let Some(s) = self.sessions.get_mut(&hash) {
-                            if let Some(p) = s.peers.get_mut(&conn) {
-                                let mut r = chunk[..want].to_vec();
-                                r.append(&mut p.out);
-                                p.out = r;
-                            }
-                        }
-                        break;
+                }
+                Err(Error::WouldBlock) => break,
+                Err(_) => {
+                    let mut ctx = SessionCtx {
+                        host: &mut self.host,
+                        cache: &mut self.cache,
+                        peer_id: self.peer_id,
+                        port: self.cfg.listen_port,
+                        now,
+                        dht: self.dht.as_mut(),
+                        events: &mut self.events,
+                    };
+                    if let Some(s) = self.sessions.get_mut(&hash) {
+                        s.drop_peer(
+                            conn,
+                            crate::monitoring::FailureCategory::Unreachable,
+                            &mut ctx,
+                        );
                     }
-                    Err(_) => {
-                        let mut ctx = SessionCtx {
-                            host: &mut self.host,
-                            cache: &mut self.cache,
-                            peer_id: self.peer_id,
-                            port: self.cfg.listen_port,
-                            now,
-                            dht: self.dht.as_mut(),
-                            events: &mut self.events,
-                        };
-                        if let Some(s) = self.sessions.get_mut(&hash) {
-                            s.drop_peer(
-                                conn,
-                                crate::monitoring::FailureCategory::Timeout,
-                                &mut ctx,
-                            );
-                        }
-                        break;
-                    }
+                    break;
                 }
             }
         }
+        if sent != 0 {
+            if let Some(p) = self
+                .sessions
+                .get_mut(&hash)
+                .and_then(|s| s.peers.get_mut(&conn))
+            {
+                p.out.drain(..sent);
+                p.handshake_reply_remaining = p.handshake_reply_remaining.saturating_sub(sent);
+            }
+        }
+        sent
     }
 
     // -------- transport routing (TCP vs uTP) --------
@@ -1674,15 +1837,42 @@ impl<H: Host> Engine<H> {
         }
     }
 
-    /// Non-blocking write to either transport.
-    fn stream_send(&mut self, conn: ConnId, data: &[u8]) -> Result<usize> {
-        if crate::utp::is_utp_handle(conn) {
-            if !self.utp.is_live(conn) {
-                return Err(Error::NotFound);
+    fn open_connections(&self) -> usize {
+        self.conn_owner.len() + self.inbound.len() + self.tcp_probes.values().flatten().count()
+    }
+
+    fn close_probe(&mut self, utp: ConnId) {
+        if let Some(Some(tcp)) = self.tcp_probes.remove(&utp) {
+            self.host.tcp_close(tcp);
+        }
+    }
+
+    // Give UDP a head start. On a path that drops UDP a reachable TCP peer
+    // needn't wait for SYN retries. A failed TCP probe leaves uTP running.
+    fn probe_tcp(&mut self, utp: ConnId, hash: InfoHash, now: u64) -> Option<ConnId> {
+        if !self.tcp_probes.contains_key(&utp) {
+            let peer = self.sessions.get(&hash)?.peers.get(&utp)?;
+            if now.saturating_sub(peer.connected_at) < 250
+                || self.open_connections() >= self.cfg.global_max_connections
+                || self.ip_count(&peer.addr) >= self.cfg.max_connections_per_ip
+            {
+                return None;
             }
-            self.utp.send(conn, data)
-        } else {
-            self.host.tcp_send(conn, data)
+            self.tcp_probes
+                .insert(utp, self.host.tcp_connect(&peer.addr).ok());
+        }
+        let tcp = (*self.tcp_probes.get(&utp)?)?;
+        match self.host.tcp_connect_done(tcp) {
+            Ok(()) => {
+                self.tcp_probes.remove(&utp);
+                Some(tcp)
+            }
+            Err(Error::WouldBlock) => None,
+            Err(_) => {
+                self.host.tcp_close(tcp);
+                self.tcp_probes.insert(utp, None);
+                None
+            }
         }
     }
 
@@ -1695,24 +1885,48 @@ impl<H: Host> Engine<H> {
         }
     }
 
+    fn replace_pending_transport(&mut self, hash: InfoHash, utp: ConnId, tcp: ConnId, now: u64) {
+        self.conn_owner.remove(&utp);
+        let session = self.sessions.get_mut(&hash).unwrap();
+        let mut peer = session.peers.remove(&utp).unwrap();
+        peer.id = tcp;
+        peer.connected_at = now;
+        session.peers.insert(tcp, peer);
+        self.conn_owner.insert(tcp, hash);
+    }
+
     /// Tear down a uTP connection (timeout / reap). With `tcp_fallback`, a
     /// peer whose uTP handshake never completed is retried over TCP.
     fn cleanup_utp_conn(&mut self, conn: ConnId, now: u64, tcp_fallback: bool) {
+        self.utp.discard(conn);
+        let probe = self.tcp_probes.remove(&conn);
         self.connect_deadline.remove(&conn);
         self.connecting.retain(|&c| c != conn);
         self.inbound.remove(&conn);
-        let hash = self.conn_owner.remove(&conn);
-        if let Some(hash) = hash {
+        if let Some(hash) = self.conn_owner.get(&conn).copied() {
             let peer_info = self
                 .sessions
                 .get(&hash)
                 .and_then(|s| s.peers.get(&conn))
                 .map(|p| (p.addr, p.source));
-            let fallback_conn = if tcp_fallback && !self.cfg.proxy.is_some() {
-                peer_info.and_then(|(addr, _)| self.host.tcp_connect(&addr).ok())
+            let fallback_conn = if tcp_fallback && self.cfg.proxy.is_none() && peer_info.is_some() {
+                probe.unwrap_or_else(|| {
+                    peer_info.and_then(|(addr, _)| self.host.tcp_connect(&addr).ok())
+                })
             } else {
+                if let Some(Some(tcp)) = probe {
+                    self.host.tcp_close(tcp);
+                }
                 None
             };
+            if let Some(tcp) = fallback_conn {
+                self.replace_pending_transport(hash, conn, tcp, now);
+                self.connecting.push(tcp);
+                self.connect_deadline
+                    .insert(tcp, now.saturating_add(self.cfg.connect_timeout_ms));
+                return;
+            }
+            self.conn_owner.remove(&conn);
             let mut ctx = SessionCtx {
                 host: &mut self.host,
                 cache: &mut self.cache,
@@ -1724,25 +1938,27 @@ impl<H: Host> Engine<H> {
             };
             if let Some(s) = self.sessions.get_mut(&hash) {
                 s.drop_peer(conn, crate::monitoring::FailureCategory::Timeout, &mut ctx);
-                if let Some(tcp_conn) = fallback_conn {
-                    self.conn_owner.insert(tcp_conn, hash);
-                    self.connecting.push(tcp_conn);
-                    self.connect_deadline
-                        .insert(tcp_conn, now.saturating_add(self.cfg.connect_timeout_ms));
-                    if let Some((addr, source)) = peer_info {
-                        s.attach_peer(tcp_conn, addr, true, source, &mut ctx);
-                    }
-                }
             }
+        } else if let Some(Some(tcp)) = probe {
+            self.host.tcp_close(tcp);
         }
     }
 
     /// Handle an inbound connection until its handshake reveals the hash.
     fn pump_inbound(&mut self, conn: ConnId, now: u64) {
+        if self.inbound.get(&conn).is_some_and(|p| now >= p.deadline) {
+            self.inbound.remove(&conn);
+            self.stream_close(conn);
+            return;
+        }
         let mut recv_buf = [0u8; 16 * 1024];
         loop {
             match self.stream_recv(conn, &mut recv_buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    self.inbound.remove(&conn);
+                    self.stream_close(conn);
+                    return;
+                }
                 Ok(n) => {
                     let overflow = self
                         .inbound
@@ -1755,6 +1971,9 @@ impl<H: Host> Engine<H> {
                     }
                     if let Some(p) = self.inbound.get_mut(&conn) {
                         p.buf.extend_from_slice(&recv_buf[..n]);
+                        if p.buf.len() >= crate::wire::HANDSHAKE_LEN {
+                            break;
+                        }
                     }
                 }
                 Err(Error::WouldBlock) => break,
@@ -1765,7 +1984,7 @@ impl<H: Host> Engine<H> {
                 }
             }
         }
-        let (infohash, their) = {
+        let infohash = {
             let p = match self.inbound.get(&conn) {
                 Some(p) => p,
                 None => return,
@@ -1774,13 +1993,7 @@ impl<H: Host> Engine<H> {
                 return;
             }
             match Handshake::parse(&p.buf[..crate::wire::HANDSHAKE_LEN]) {
-                Ok(h) => {
-                    let mut ih = [0u8; 32];
-                    ih[..20].copy_from_slice(&h.info_hash);
-                    let len = if h.has_v2() { 32 } else { 20 };
-                    let _ = len;
-                    (InfoHash::v1(h.info_hash), h)
-                }
+                Ok(h) => h.info_hash,
                 Err(_) => {
                     self.inbound.remove(&conn);
                     self.stream_close(conn);
@@ -1788,18 +2001,11 @@ impl<H: Host> Engine<H> {
                 }
             }
         };
-        let session_hash = self
-            .sessions
-            .keys()
-            .copied()
-            .find(|h| h.as_bytes() == infohash.as_bytes())
-            .or_else(|| {
-                self.sessions
-                    .keys()
-                    .copied()
-                    .find(|h| h.as_bytes()[..20] == infohash.as_bytes()[..20])
-            });
-        let session_hash = match session_hash {
+        let session_hash = self.session_by_wire_hash(infohash);
+        let session_hash = match session_hash.filter(|h| {
+            self.sessions[h].is_active()
+                && self.sessions[h].peers.len() < self.sessions[h].cfg.max_peers as usize
+        }) {
             Some(h) => h,
             None => {
                 // unknown torrent: drop
@@ -1808,10 +2014,7 @@ impl<H: Host> Engine<H> {
                 return;
             }
         };
-        let (addr, leftover) = {
-            let p = self.inbound.remove(&conn).unwrap();
-            (p.addr, p.buf[crate::wire::HANDSHAKE_LEN..].to_vec())
-        };
+        let inbound = self.inbound.remove(&conn).unwrap();
         self.conn_owner.insert(conn, session_hash);
         let mut ctx = SessionCtx {
             host: &mut self.host,
@@ -1823,12 +2026,9 @@ impl<H: Host> Engine<H> {
             events: &mut self.events,
         };
         if let Some(s) = self.sessions.get_mut(&session_hash) {
-            s.attach_peer(conn, addr, false, DiscoverySource::Manual, &mut ctx);
-            if !leftover.is_empty() {
-                s.on_data(conn, &leftover, &mut ctx);
-            }
+            s.attach_peer(conn, inbound.addr, false, DiscoverySource::Manual, &mut ctx);
+            s.on_data(conn, &inbound.buf, &mut ctx);
         }
-        let _ = their;
     }
 
     /// Receive UDP datagrams and route them.
@@ -1951,21 +2151,25 @@ impl<H: Host> Engine<H> {
         out
     }
 
-    /// A list of infohashes of currently active sessions, for LSD announces.
-    /// Only 20-byte (v1) hashes are announced — LSD cannot carry v2 32-byte
-    /// hashes.
+    fn session_by_wire_hash(&self, hash: [u8; 20]) -> Option<InfoHash> {
+        let v1 = InfoHash::v1(hash);
+        if self.sessions.contains_key(&v1) {
+            return Some(v1);
+        }
+        self.sessions
+            .values()
+            .find(|s| s.tracker_hash == hash)
+            .map(|s| s.info_hash)
+    }
+
+    /// Public active sessions use the same 20-byte swarm identifier as the handshake.
     fn lsd_active_hashes(&self) -> Vec<[u8; 20]> {
         let mut out = Vec::new();
         for s in self.sessions.values() {
-            if !s.is_active() {
+            if !s.is_active() || s.is_private() {
                 continue;
             }
-            let b = s.info_hash.as_bytes();
-            if b.len() == 20 {
-                let mut ih = [0u8; 20];
-                ih.copy_from_slice(b);
-                out.push(ih);
-            }
+            out.push(s.tracker_hash);
         }
         out
     }
@@ -2057,6 +2261,9 @@ impl<H: Host> Engine<H> {
     /// a hostile neighbour could spoof a victim's source address on a burst
     /// of `BT-SEARCH` datagrams and make us reflect traffic at them.
     fn handle_lsd_datagram(&mut self, addr: NetAddr, payload: &[u8], now: u64) {
+        if !self.cfg.lsd_enabled {
+            return;
+        }
         self.lsd_received = self.lsd_received.saturating_add(1);
         let Some(ann) = crate::lsd::parse(payload) else {
             return;
@@ -2064,30 +2271,36 @@ impl<H: Host> Engine<H> {
         if ann.cookie == Some(self.lsd.cookie) {
             return; // our own announce looped back
         }
-        if ann.port == 0 {
-            return;
-        }
-
-        if now.saturating_sub(self.lsd_last_reply.get(&addr).copied().unwrap_or(0))
-            < crate::lsd::LSD_REPLY_GAP_MS
+        if ann.port == 0
+            || ann.infohashes.iter().all(|ih| {
+                self.session_by_wire_hash(*ih)
+                    .is_some_and(|h| self.sessions[&h].is_private())
+            })
         {
             return;
         }
-        self.lsd_last_reply.insert(addr, now);
-        if self.lsd_last_reply.len() > 1024 {
+
+        if self.lsd_last_reply.len() >= 1024 {
             self.lsd_last_reply
                 .retain(|_, t| now.saturating_sub(*t) < crate::lsd::LSD_REPLY_GAP_MS);
         }
-        // A valid announce proves a live BT neighbour on our LAN. Record it
-        // for the adaptive pacing, and promote it into the DHT routing
-        // table (**discover → route**): LAN nodes are low-latency,
-        // high-uptime DHT neighbours, and on networks where the public
-        // bootstrap routers are slow or blocked this materially improves
-        // node discovery. Promoted at most once per neighbour window, like
-        // bootstrap (ZERO placeholder → ping for the real id).
+        let mut may_reply = self.lsd_last_reply.len() < 1024
+            && self
+                .lsd_last_reply
+                .get(&addr)
+                .is_none_or(|t| now.saturating_sub(*t) >= crate::lsd::LSD_REPLY_GAP_MS);
+        // Use the LAN endpoint as a DHT bootstrap contact at most once per
+        // neighbour window. Its find_node reply supplies the real node ID.
         self.lsd_last_recv_at = now;
-        if now.saturating_sub(self.lsd_dht_promoted.get(&addr).copied().unwrap_or(0))
-            >= crate::lsd::LSD_NEIGHBOR_WINDOW_MS
+        if self.lsd_dht_promoted.len() >= 1024 {
+            self.lsd_dht_promoted
+                .retain(|_, t| now.saturating_sub(*t) < crate::lsd::LSD_NEIGHBOR_WINDOW_MS);
+        }
+        if self.lsd_dht_promoted.len() < 1024
+            && self
+                .lsd_dht_promoted
+                .get(&addr)
+                .is_none_or(|t| now.saturating_sub(*t) >= crate::lsd::LSD_NEIGHBOR_WINDOW_MS)
         {
             let lan_peer = match addr {
                 NetAddr::V4(ip, _) => Some(NetAddr::V4(ip, ann.port)),
@@ -2096,10 +2309,6 @@ impl<H: Host> Engine<H> {
             if let (Some(lan), Some(d)) = (lan_peer, self.dht.as_mut()) {
                 d.bootstrap(&[lan], now);
                 self.lsd_dht_promoted.insert(addr, now);
-                if self.lsd_dht_promoted.len() > 1024 {
-                    self.lsd_dht_promoted
-                        .retain(|_, t| now.saturating_sub(*t) < crate::lsd::LSD_NEIGHBOR_WINDOW_MS);
-                }
             }
         }
         let group = match addr {
@@ -2107,25 +2316,34 @@ impl<H: Host> Engine<H> {
             NetAddr::V6(..) => crate::lsd::LSD_GROUP_V6,
         };
         for ih in ann.infohashes {
-            let Some(s) = self.sessions.get_mut(&crate::metainfo::InfoHash::v1(ih)) else {
+            let Some(hash) = self.session_by_wire_hash(ih) else {
                 continue; // we don't have this torrent
             };
+            let s = self.sessions.get_mut(&hash).unwrap();
+            if !s.is_active() || s.is_private() {
+                continue;
+            }
             let peer_addr = match addr {
                 NetAddr::V4(ip, _) => NetAddr::V4(ip, ann.port),
                 NetAddr::V6(ip, _) => NetAddr::V6(ip, ann.port),
             };
-            let resp = crate::lsd::build_announce(
-                &ih,
-                self.cfg.listen_port,
-                Some(&self.lsd.cookie),
-                group,
-            );
-            let _ = self.host.udp_send(&addr, &resp);
+            if may_reply {
+                let resp = crate::lsd::build_announce(
+                    &ih,
+                    self.cfg.listen_port,
+                    Some(&self.lsd.cookie),
+                    group,
+                );
+                let _ = self.host.udp_send(&addr, &resp);
+                self.lsd_last_reply.insert(addr, now);
+                may_reply = false;
+            }
             // And add them to the swarm for this torrent.
+            let queued_before = s.connect_queue.len();
             s.enqueue_peer(peer_addr, crate::monitoring::DiscoverySource::Lsd, now);
-            s.monitor
-                .record_discovery(crate::monitoring::DiscoverySource::Lsd);
-            self.lsd_discovered = self.lsd_discovered.saturating_add(1);
+            self.lsd_discovered = self
+                .lsd_discovered
+                .saturating_add(u64::from(s.connect_queue.len() != queued_before));
         }
     }
 
@@ -2155,6 +2373,13 @@ impl<H: Host> Engine<H> {
                     .count()
             })
             .sum()
+    }
+
+    /// Discovery, accepted handshakes, failure counts and verified-piece timing for one swarm.
+    pub fn swarm_report(&self, hash: &InfoHash) -> Option<crate::monitoring::SwarmReport> {
+        self.sessions
+            .get(hash)
+            .map(|s| s.monitor.report(self.host.now_ms()))
     }
 
     /// Live peer snapshot for one torrent (address, client tag, phase, seed
@@ -2226,17 +2451,16 @@ impl<H: Host> Engine<H> {
         }
     }
 
-    /// Flush dirty pieces to disk so every verified piece actually reaches
-    /// stable storage. Call right before persisting resume state — the saved
-    /// `have` bitfield must only claim pieces whose bytes are really on disk,
-    /// otherwise a crash would "restore" pieces that are missing from the
-    /// `.part` files (silent corruption) instead of re-downloading them.
-    /// Bounded to 32 MiB so a slow disk can never freeze the engine loop.
-    pub fn flush_cache(&mut self) {
-        let _ = self.cache.flush_bounded(&mut self.host, 32 * 1024 * 1024);
+    /// Flush all pending payload writes and sync the open files. Call before
+    /// persisting a resume snapshot and handle any storage error before saving.
+    pub fn flush_cache(&mut self) -> Result<()> {
+        for s in self.sessions.values() {
+            s.sync_files(&mut self.host, &mut self.cache)?;
+        }
+        Ok(())
     }
 
-    /// Save session state for persistence (returns binary bytes).
+    /// Snapshot the in-memory state. Use `flush_cache` before saving to stable storage.
     pub fn save_state(&self) -> crate::state::SessionState {
         let mut st = crate::state::SessionState {
             version: 1,
@@ -2260,6 +2484,15 @@ impl<H: Host> Engine<H> {
                     .as_ref()
                     .map(|t| t.info_raw.clone())
                     .unwrap_or_default(),
+                piece_layers: s
+                    .torrent
+                    .iter()
+                    .flat_map(|t| {
+                        t.piece_layers
+                            .iter()
+                            .map(|(root, h)| (root.full(), h.clone()))
+                    })
+                    .collect(),
             });
         }
         if let Some(d) = &self.dht {
@@ -2406,6 +2639,9 @@ pub mod engine_events {
 #[allow(dead_code)]
 fn _assert_send<T: Send>(_: &T) {}
 
+#[cfg(all(test, feature = "std"))]
+mod loopback_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2426,6 +2662,92 @@ mod tests {
         ]);
         let data = crate::bencode::encode_to_vec(&dict(vec![(b"info", info)]));
         Torrent::from_bytes(&data).expect("torrent")
+    }
+
+    #[test]
+    fn removal_can_be_retried_after_file_sync_fails() {
+        let mut cfg = EngineConfig::default();
+        cfg.session.use_default_trackers = false;
+        let mut engine = Engine::new(crate::disk_cache::tests::MemHost::new(), cfg);
+        let hash = engine
+            .add_torrent_obj(make_torrent(), "/downloads")
+            .unwrap();
+        engine.start(&hash).unwrap();
+        engine.host.fail_sync = true;
+        assert_eq!(engine.flush_cache(), Err(Error::Io));
+        assert_eq!(engine.remove_torrent(&hash), Err(Error::Io));
+        assert_eq!(engine.torrent_count(), 1);
+        engine.host.fail_sync = false;
+        engine.flush_cache().unwrap();
+        engine.remove_torrent(&hash).unwrap();
+        assert_eq!(engine.torrent_count(), 0);
+    }
+
+    #[test]
+    fn queued_sources_survive_global_and_ip_limits() {
+        let mut cfg = EngineConfig {
+            global_max_connections: 2,
+            max_connections_per_ip: 1,
+            dht_enabled: false,
+            lsd_enabled: false,
+            port_mapping: false,
+            ..Default::default()
+        };
+        cfg.session.use_default_trackers = false;
+        let mut engine = Engine::new(crate::disk_cache::tests::MemHost::new(), cfg);
+        let hash = engine
+            .add_torrent_obj(make_torrent(), "/downloads")
+            .unwrap();
+        engine.start(&hash).unwrap();
+        engine.udp_open = true;
+        let a = NetAddr::v4(192, 0, 2, 1, 10);
+        let b = NetAddr::v4(192, 0, 2, 1, 11);
+        let c = NetAddr::v4(198, 51, 100, 1, 10);
+        let s = engine.sessions.get_mut(&hash).unwrap();
+        for (addr, source) in [
+            (a, DiscoverySource::Tracker),
+            (a, DiscoverySource::Pex),
+            (b, DiscoverySource::Dht),
+            (c, DiscoverySource::Lsd),
+        ] {
+            s.enqueue_peer(addr, source, 1);
+        }
+        engine.drive_connect_queue(hash, 1);
+        assert_eq!(
+            engine.sessions[&hash].connect_queue,
+            [(b, DiscoverySource::Dht)]
+        );
+        assert_eq!(engine.open_connections(), 2);
+        let conn = engine.sessions[&hash]
+            .peers
+            .values()
+            .find(|p| p.addr == a)
+            .unwrap()
+            .id;
+        assert!(engine.probe_tcp(conn, hash, 300).is_none());
+        assert!(engine.tcp_probes.is_empty());
+        engine.cleanup_utp_conn(conn, 301, false);
+        let s = engine.sessions.get_mut(&hash).unwrap();
+        s.enqueue_peer(a, DiscoverySource::Dht, 302);
+        assert_eq!(s.connect_queue, [(b, DiscoverySource::Dht)]);
+        engine.drive_connect_queue(hash, 302);
+        assert_eq!(engine.open_connections(), 2);
+        assert!(engine.sessions[&hash].connect_queue.is_empty());
+        let s = engine.sessions.get_mut(&hash).unwrap();
+        s.enqueue_peer(a, DiscoverySource::Dht, 60_301);
+        assert_eq!(s.connect_queue.as_slice(), &[(a, DiscoverySource::Dht)]);
+        let report = engine.swarm_report(&hash).unwrap();
+        assert_eq!(
+            (
+                report.tracker.discovered,
+                report.pex.discovered,
+                report.dht.discovered,
+                report.lsd.discovered
+            ),
+            (1, 0, 1, 1)
+        );
+        assert_eq!(report.tracker.failed, 1);
+        assert_eq!(report.tracker.connected, 0);
     }
 
     /// A host whose UDP socket can never open but which can resolve the DHT
@@ -2589,7 +2911,10 @@ mod tests {
         fn udp_join_multicast(&mut self, _a: NetAddr) -> crate::error::Result<()> {
             Ok(())
         }
-        fn udp_recv(&mut self, _b: &mut [u8]) -> crate::error::Result<(NetAddr, usize)> {
+        fn udp_recv(&mut self, b: &mut [u8]) -> crate::error::Result<(NetAddr, usize)> {
+            if self.lsd_open == 0 {
+                return self.udp_recv_lsd(b);
+            }
             Err(crate::error::Error::WouldBlock)
         }
         fn udp_open_lsd(&mut self, _p: u16) -> crate::error::Result<()> {
@@ -2685,6 +3010,102 @@ mod tests {
     }
 
     #[test]
+    fn disabled_lsd_ignores_announces_on_shared_udp_socket() {
+        let host = LsdHost {
+            lsd_open: 0,
+            lsd_joins: 0,
+            feed: None,
+        };
+        let mut engine = Engine::new(
+            host,
+            EngineConfig {
+                lsd_enabled: false,
+                ..Default::default()
+            },
+        );
+        let hash = engine.add_torrent_obj(make_torrent(), "/tmp").unwrap();
+        engine.start(&hash).unwrap();
+        let msg = crate::lsd::build_announce(
+            &hash.as_bytes().try_into().unwrap(),
+            6882,
+            None,
+            crate::lsd::LSD_GROUP_V4,
+        );
+        engine.host.feed = Some((NetAddr::V4([192, 168, 1, 50], 6771), msg));
+        engine.tick().unwrap();
+        assert!(engine.host.feed.is_none());
+        assert_eq!((engine.host.lsd_open, engine.host.lsd_joins), (0, 0));
+        assert_eq!(engine.lsd_stats(), (0, 0, 0));
+        assert_eq!(engine.lsd_dht_promotions(), 0);
+        assert!(engine.sessions[&hash].peers.is_empty());
+    }
+
+    #[test]
+    fn private_torrent_ignores_lan_discovery_in_both_directions() {
+        let host = LsdHost {
+            lsd_open: 0,
+            lsd_joins: 0,
+            feed: None,
+        };
+        let mut engine = Engine::new(host, EngineConfig::default());
+        let mut t = make_torrent();
+        t.private = true;
+        let hash = engine.add_torrent_obj(t, "/tmp").unwrap();
+        engine.start(&hash).unwrap();
+        let msg = crate::lsd::build_announce(
+            &hash.as_bytes().try_into().unwrap(),
+            6882,
+            None,
+            crate::lsd::LSD_GROUP_V4,
+        );
+        engine.host.feed = Some((NetAddr::V4([192, 168, 1, 50], 6771), msg));
+        engine.tick().unwrap();
+        assert_eq!(engine.lsd_stats(), (0, 1, 0));
+        assert_eq!(engine.lsd_dht_promotions(), 0);
+        assert!(engine.sessions[&hash].peers.is_empty());
+    }
+
+    #[test]
+    fn v2_lsd_uses_truncated_wire_hash_and_respects_private_flag() {
+        use crate::bencode::{bytes, dict, encode_to_vec, int};
+        for private in [false, true] {
+            let host = LsdHost {
+                lsd_open: 0,
+                lsd_joins: 0,
+                feed: None,
+            };
+            let mut engine = Engine::new(host, EngineConfig::default());
+            let file = dict(vec![
+                (b"length", int(1)),
+                (
+                    b"pieces root",
+                    bytes(crate::crypto::Sha256::digest(b"x").to_vec()),
+                ),
+            ]);
+            let tree = dict(vec![(b"x", dict(vec![(b"", file)]))]);
+            let info = dict(vec![
+                (b"file tree", tree),
+                (b"meta version", int(2)),
+                (b"name", bytes("x")),
+                (b"piece length", int(16384)),
+                (b"private", int(private as i64)),
+            ]);
+            let data = encode_to_vec(&dict(vec![(b"info", info)]));
+            let hash = engine.add_torrent(&data, "/tmp").unwrap();
+            let wire_hash: [u8; 20] = hash.as_bytes()[..20].try_into().unwrap();
+            assert_eq!(hash.as_bytes().len(), 32);
+            engine.start(&hash).unwrap();
+            assert_eq!(engine.lsd_active_hashes().contains(&wire_hash), !private);
+            let msg = crate::lsd::build_announce(&wire_hash, 6882, None, crate::lsd::LSD_GROUP_V4);
+            engine.host.feed = Some((NetAddr::v4(192, 168, 1, 50, 6771), msg));
+            engine.tick().unwrap();
+            assert_eq!(engine.lsd_stats().2, u64::from(!private));
+            assert_eq!(engine.lsd_dht_promotions(), usize::from(!private));
+            assert_eq!(engine.sessions[&hash].peers.len(), usize::from(!private));
+        }
+    }
+
+    #[test]
     fn lsd_lan_node_is_promoted_into_dht_routing_table() {
         use crate::lsd;
         let host = LsdHost {
@@ -2740,11 +3161,13 @@ mod tests {
     /// Host that counts LSD multicast announces (v4 + v6 each count once).
     struct BurstHost {
         sends: usize,
+        tcp_bytes: usize,
+        now: u64,
     }
 
     impl crate::platform::Host for BurstHost {
         fn now_ms(&self) -> u64 {
-            1_000_000
+            self.now
         }
         fn fill_random(&mut self, b: &mut [u8]) {
             for (i, x) in b.iter_mut().enumerate() {
@@ -2769,8 +3192,9 @@ mod tests {
         fn tcp_connect_done(&mut self, _id: ConnId) -> crate::error::Result<()> {
             Err(crate::error::Error::NotSupported)
         }
-        fn tcp_send(&mut self, _id: ConnId, _d: &[u8]) -> crate::error::Result<usize> {
-            Err(crate::error::Error::NotSupported)
+        fn tcp_send(&mut self, _id: ConnId, data: &[u8]) -> crate::error::Result<usize> {
+            self.tcp_bytes += data.len();
+            Ok(data.len())
         }
         fn tcp_recv(&mut self, _id: ConnId, _b: &mut [u8]) -> crate::error::Result<usize> {
             Err(crate::error::Error::WouldBlock)
@@ -2829,7 +3253,11 @@ mod tests {
         // A freshly-started (or just-completed) seed must be discoverable by
         // LAN neighbours within seconds, not after the round-robin's next
         // minute boundary. The active-set-change burst is the mechanism.
-        let host = BurstHost { sends: 0 };
+        let host = BurstHost {
+            sends: 0,
+            tcp_bytes: 0,
+            now: 1_000_000,
+        };
         let mut engine = Engine::new(host, EngineConfig::default());
         let t1 = make_torrent();
         let h1 = t1.info_hash;
@@ -2867,6 +3295,54 @@ mod tests {
             engine.host.sends,
             2 + 4,
             "set change must burst-announce all active hashes"
+        );
+    }
+
+    #[test]
+    fn saturated_upload_rotates_between_ready_connections() {
+        let mut cfg = EngineConfig {
+            global_upload_limit_bps: 1024,
+            lsd_enabled: false,
+            dht_enabled: false,
+            ..Default::default()
+        };
+        cfg.session.use_default_trackers = false;
+        let host = BurstHost {
+            sends: 0,
+            tcp_bytes: 0,
+            now: 1_000_000,
+        };
+        let mut engine = Engine::new(host, cfg);
+        let hash = engine.add_torrent_obj(make_torrent(), "/tmp").unwrap();
+        engine.start(&hash).unwrap();
+        for id in 1..=3 {
+            let mut peer = crate::swarm::Peer::new(
+                id,
+                NetAddr::v4(192, 0, 2, id as u8, 6881),
+                1,
+                DiscoverySource::Manual,
+                4,
+            );
+            peer.phase = crate::swarm::PeerPhase::Ready;
+            peer.connected_at = engine.host.now;
+            peer.last_active = engine.host.now;
+            peer.out.resize(65536, 0);
+            engine
+                .sessions
+                .get_mut(&hash)
+                .unwrap()
+                .peers
+                .insert(id, peer);
+            engine.conn_owner.insert(id, hash);
+        }
+        for turn in 0..9 {
+            engine.tick().unwrap();
+            assert_eq!(engine.last_upload_turn, Some(turn % 3 + 1));
+            engine.host.now += 1000;
+        }
+        assert_eq!(
+            engine.host.tcp_bytes as u64,
+            engine.global_up.capacity() + 8 * 1024
         );
     }
 

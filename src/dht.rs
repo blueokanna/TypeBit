@@ -139,7 +139,7 @@ impl RoutingTable {
         for i in 0..20 {
             let diff = self.id.0[i] ^ id.0[i];
             if diff != 0 {
-                return i * 8 + (7 - diff.leading_zeros() as usize);
+                return i * 8 + diff.leading_zeros() as usize;
             }
         }
         159
@@ -217,19 +217,29 @@ impl RoutingTable {
             .sum()
     }
 
-    /// Collect up to `limit` known nodes spread across buckets — one per
-    /// bucket — for persistence / bootstrap (good geographic coverage).
+    /// Collect up to `limit` contacts, taking one from each populated
+    /// bucket before selecting a second contact from any bucket.
     pub fn export(&self, limit: usize) -> Vec<NodeEntry> {
-        let mut out = Vec::new();
-        for b in &self.buckets {
-            if let Some(n) = b.nodes.first() {
-                out.push(n.clone());
-                if out.len() >= limit {
-                    break;
+        let mut nodes = Vec::new();
+        for depth in 0..self
+            .buckets
+            .iter()
+            .map(|b| b.nodes.len())
+            .max()
+            .unwrap_or(0)
+        {
+            for bucket in &self.buckets {
+                if nodes.len() == limit {
+                    return nodes;
+                }
+                if let Some(n) = bucket.nodes.iter().rev().nth(depth) {
+                    if n.id != NodeId::ZERO && n.addr.port() != 0 {
+                        nodes.push(n.clone());
+                    }
                 }
             }
         }
-        out
+        nodes
     }
 }
 
@@ -252,7 +262,7 @@ pub enum KrpcBody {
         /// Response payload.
         resp: Resp,
         /// BEP-42: the responder's observation of the **sender's** address,
-        /// compact-encoded (4 bytes IPv4 / 16 bytes IPv6). Lets a node
+        /// compact-encoded (6 bytes IPv4 / 18 bytes IPv6). Lets a node
         /// behind NAT learn its external endpoint from well-behaved peers.
         ip: Option<Vec<u8>>,
     },
@@ -342,24 +352,11 @@ fn node_to_compact6(n: &NodeEntry) -> [u8; 38] {
     out
 }
 
-fn compact_peers(values: &[NetAddr]) -> (Vec<u8>, Vec<u8>) {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    for v in values {
-        match v {
-            NetAddr::V4(_, _) => {
-                if let Some(b) = v.to_compact6() {
-                    v4.extend_from_slice(&b);
-                }
-            }
-            NetAddr::V6(_, _) => {
-                if let Some(b) = v.to_compact18() {
-                    v6.extend_from_slice(&b);
-                }
-            }
-        }
+fn compact_endpoint(addr: &NetAddr) -> Vec<u8> {
+    match addr {
+        NetAddr::V4(..) => addr.to_compact6().unwrap().to_vec(),
+        NetAddr::V6(..) => addr.to_compact18().unwrap().to_vec(),
     }
-    (v4, v6)
 }
 
 fn compact_nodes(nodes: &[NodeEntry]) -> (Vec<u8>, Vec<u8>) {
@@ -404,8 +401,8 @@ pub fn encode(msg: &KrpcMsg) -> Vec<u8> {
             root.push((b"y", bytes("r")));
             let mut r: Vec<(&[u8], BVal)> = vec![(b"id", bytes(id.0.to_vec()))];
             if let Some(ipv) = ip {
-                if ipv.len() == 4 || ipv.len() == 16 {
-                    r.push((b"ip", bytes(ipv.clone())));
+                if matches!(ipv.len(), 4 | 6 | 16 | 18) {
+                    root.push((b"ip", bytes(ipv.clone())));
                 }
             }
             match resp {
@@ -425,12 +422,11 @@ pub fn encode(msg: &KrpcMsg) -> Vec<u8> {
                     ..
                 } => {
                     r.push((b"token", bytes(token.clone())));
-                    let (v4, v6) = compact_peers(values);
-                    if !v4.is_empty() {
-                        r.push((b"values", bytes(v4)));
-                    }
-                    if !v6.is_empty() {
-                        r.push((b"values6", bytes(v6)));
+                    if !values.is_empty() {
+                        r.push((
+                            b"values",
+                            list(values.iter().map(|a| bytes(compact_endpoint(a))).collect()),
+                        ));
                     }
                     let (n4, n6) = compact_nodes(nodes);
                     if !n4.is_empty() {
@@ -530,8 +526,9 @@ pub fn decode(payload: &[u8]) -> Result<KrpcMsg> {
                     .and_then(|x| x.as_bytes())
                     .ok_or(Error::Dht)?,
             )?);
-            let ip = r
+            let ip = d
                 .get(&b"ip"[..])
+                .or_else(|| r.get(&b"ip"[..]))
                 .and_then(|x| x.as_bytes())
                 .map(|b| b.to_vec())
                 .filter(|b| b.len() == 4 || b.len() == 6 || b.len() == 16 || b.len() == 18);
@@ -554,7 +551,7 @@ pub fn decode(payload: &[u8]) -> Result<KrpcMsg> {
                     },
                     ip,
                 }
-            } else if r.contains_key(&b"nodes"[..]) {
+            } else if r.contains_key(&b"nodes"[..]) || r.contains_key(&b"nodes6"[..]) {
                 let mut nodes = parse_compact_nodes(r.get(&b"nodes"[..]));
                 nodes.extend(parse_compact_nodes6(r.get(&b"nodes6"[..])));
                 KrpcBody::Response {
@@ -596,16 +593,8 @@ fn read20(b: &[u8]) -> Result<[u8; 20]> {
     Ok(out)
 }
 
-/// Parse a get_peers response's `values` field. BEP-5 permits TWO shapes in
-/// the wild:
-/// 1. A single byte string of concatenated compact peers (modern/current).
-/// 2. A LIST of byte strings (legacy/mainline, e.g. libtorrent-era nodes),
-///    where each item is one compact endpoint (6/18 bytes) or a 20-byte peer
-///    node-id (no endpoint — skipped).
-///
-/// The old code only handled shape 1, so every list-form response yielded
-/// ZERO peers — which made tracker-less magnets (pure-DHT discovery) unable
-/// to find any peers even when the DHT was answering with values.
+/// Decode BEP-5 compact peer strings in a list. Also accept concatenated
+/// peer strings and the separate `values6` field used by some implementations.
 fn parse_values_field(
     v: Option<&crate::bencode::BVal>,
     v6: Option<&crate::bencode::BVal>,
@@ -713,6 +702,7 @@ pub enum DatagramOutcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingKind {
     Ping,
+    Bootstrap,
     Lookup,
     Announce,
 }
@@ -720,6 +710,7 @@ enum PendingKind {
 struct Pending {
     node: NodeEntry,
     query: Vec<u8>,
+    ready_to_send: bool,
     sent_at: u64,
     retries: u32,
     kind: PendingKind,
@@ -757,8 +748,6 @@ pub struct Dht {
     tx_counter: u32,
     pending: BTreeMap<u32, Pending>,
     lookups: Vec<Lookup>,
-    /// Endpoints we have announced to recently (dedupe).
-    announced: Vec<NetAddr>,
     /// Peers discovered by `get_peers` lookups, kept **beyond the lookup's
     /// lifetime** (infohash → peers). A lookup that is pruned (timeout or
     /// exhausted before the bootstrap populated the table) must not throw
@@ -807,7 +796,6 @@ impl Dht {
             tx_counter: 0,
             pending: BTreeMap::new(),
             lookups: Vec::new(),
-            announced: Vec::new(),
             peer_cache: BTreeMap::new(),
             peer_store: BTreeMap::new(),
             external_witnesses: BTreeMap::new(),
@@ -822,27 +810,31 @@ impl Dht {
         &self.table
     }
 
-    /// Export up to `limit` known nodes as compact 26-byte entries
-    /// (20-byte id + 6-byte IPv4 endpoint) for persistence/bootstrap.
+    /// Export up to `limit` contacts with their compact IPv4 or IPv6 endpoints.
     pub fn export_nodes(&self, limit: usize) -> Vec<Vec<u8>> {
         self.table
             .export(limit)
             .iter()
-            .map(|n| node_to_compact4(n).to_vec())
+            .map(|n| match n.addr {
+                NetAddr::V4(..) => node_to_compact4(n).to_vec(),
+                NetAddr::V6(..) => node_to_compact6(n).to_vec(),
+            })
             .collect()
     }
 
-    /// Import compact 26-byte node entries (as produced by
-    /// [`Dht::export_nodes`]). Returns the number of nodes actually stored.
+    /// Import compact 26-byte IPv4 and 38-byte IPv6 entries.
+    /// Returns the number of accepted entries.
     pub fn import_nodes(&mut self, entries: &[Vec<u8>], now: u64) -> usize {
         let mut stored = 0usize;
         for e in entries {
-            if e.len() != 26 {
-                continue;
-            }
+            let addr = match e.len() {
+                26 => NetAddr::from_compact6(&e[20..]),
+                38 => NetAddr::from_compact18(&e[20..]),
+                _ => continue,
+            };
             let mut id = [0u8; 20];
             id.copy_from_slice(&e[..20]);
-            if let Some(addr) = NetAddr::from_compact6(&e[20..]) {
+            if let Some(addr) = addr.filter(|a| a.port() != 0 && NodeId(id) != NodeId::ZERO) {
                 let entry = NodeEntry {
                     id: NodeId(id),
                     addr,
@@ -882,8 +874,12 @@ impl Dht {
     }
 
     fn next_tx(&mut self) -> u32 {
-        self.tx_counter = self.tx_counter.wrapping_add(1);
-        self.tx_counter
+        loop {
+            self.tx_counter = self.tx_counter % u16::MAX as u32 + 1;
+            if !self.pending.contains_key(&self.tx_counter) {
+                return self.tx_counter;
+            }
+        }
     }
 
     /// BEP-5 token: HMAC(ip, secret), first 8 bytes hex-encoded.
@@ -907,13 +903,19 @@ impl Dht {
 
     /// Ping a node (bootstrap / bucket refresh).
     pub fn ping(&mut self, node: &NodeEntry, now: u64) -> u32 {
+        self.query_node(node, PendingKind::Ping, now)
+    }
+
+    fn query_node(&mut self, node: &NodeEntry, kind: PendingKind, now: u64) -> u32 {
         let tx = self.next_tx();
+        let bootstrap = kind == PendingKind::Bootstrap;
         let msg = KrpcMsg {
             t: tx.to_be_bytes()[2..].to_vec(),
             body: KrpcBody::Query {
-                q: "ping",
+                q: if bootstrap { "find_node" } else { "ping" },
                 args: Args {
                     id: self.id,
+                    target: bootstrap.then_some(self.id),
                     ..Default::default()
                 },
             },
@@ -923,9 +925,10 @@ impl Dht {
             Pending {
                 node: node.clone(),
                 query: encode(&msg),
+                ready_to_send: true,
                 sent_at: now,
                 retries: 0,
-                kind: PendingKind::Ping,
+                kind,
                 lookup_target: None,
             },
         ) {
@@ -934,10 +937,17 @@ impl Dht {
         tx
     }
 
-    /// Bootstrap: insert resolved seeds into the table immediately (ZERO placeholder) and ping them,
-    /// so lookups + bucket refresh start before the ping round-trip; the real id replaces the placeholder.
+    /// Ask each bootstrap router for contacts close to our ID. Keep outstanding
+    /// queries alive across bootstrap retries, including slow DNS batches.
     pub fn bootstrap(&mut self, seeds: &[NetAddr], now: u64) {
         for s in seeds {
+            if self
+                .pending
+                .values()
+                .any(|p| p.kind == PendingKind::Bootstrap && p.node.addr == *s)
+            {
+                continue;
+            }
             let e = NodeEntry {
                 id: NodeId::ZERO,
                 addr: *s,
@@ -945,7 +955,7 @@ impl Dht {
                 failed: 0,
             };
             self.table.insert(e.clone(), now);
-            self.ping(&e, now);
+            self.query_node(&e, PendingKind::Bootstrap, now);
         }
     }
 
@@ -988,12 +998,18 @@ impl Dht {
         });
     }
 
+    pub(crate) fn cancel_get_peers(&mut self, hash: [u8; 20]) {
+        self.lookups.retain(|l| l.target != hash);
+        self.pending.retain(|_, p| p.lookup_target != Some(hash));
+        self.peer_cache.remove(&hash);
+    }
+
     /// Periodic maintenance: retry pending, drive lookups, prune dedupe.
     pub fn tick(&mut self, now: u64) {
         let expired: Vec<u32> = self
             .pending
             .iter()
-            .filter(|(_, p)| now.saturating_sub(p.sent_at) > 2000)
+            .filter(|(_, p)| !p.ready_to_send && now.saturating_sub(p.sent_at) > 2000)
             .map(|(k, _)| *k)
             .collect();
         for tx in expired {
@@ -1001,6 +1017,7 @@ impl Dht {
                 if p.retries < 3 {
                     p.retries += 1;
                     p.sent_at = now;
+                    p.ready_to_send = true;
                 } else {
                     let node = p.node.clone();
                     self.pending.remove(&tx);
@@ -1018,25 +1035,10 @@ impl Dht {
             }
         }
         // Prune BEP-5 announced peers whose TTL expired (and bound the store).
-        let expired: Vec<[u8; 20]> = self
-            .peer_store
-            .iter()
-            .filter(|(_, v)| v.iter().all(|(_, exp)| now >= *exp))
-            .map(|(k, _)| *k)
-            .collect();
-        for h in expired {
-            if let Some(v) = self.peer_store.get_mut(&h) {
-                v.retain(|(_, exp)| now < *exp);
-                if v.is_empty() {
-                    self.peer_store.remove(&h);
-                }
-            }
-        }
-        // Keep only the most recent announce targets (bounded dedupe).
-        if self.announced.len() > 200 {
-            let excess = self.announced.len() - 200;
-            self.announced.drain(..excess);
-        }
+        self.peer_store.retain(|_, peers| {
+            peers.retain(|(_, expiry)| now < *expiry);
+            !peers.is_empty()
+        });
     }
 
     /// Advance one lookup: query the closest unqueried nodes.
@@ -1060,15 +1062,20 @@ impl Dht {
             return true;
         }
         // query up to ALPHA unqueried closest nodes
+        let outstanding = self
+            .pending
+            .values()
+            .filter(|p| p.kind == PendingKind::Lookup && p.lookup_target == Some(target))
+            .count();
         let to_query: Vec<NodeEntry> = self.lookups[idx]
             .closest
             .iter()
             .filter(|c| !self.lookups[idx].queried.contains(&c.id) && c.id != self.id)
-            .take(ALPHA)
+            .take(ALPHA.saturating_sub(outstanding))
             .cloned()
             .collect();
         if to_query.is_empty() {
-            if self.lookups[idx].queried.is_empty() {
+            if outstanding > 0 || self.lookups[idx].queried.is_empty() {
                 return false;
             }
             return true; // all queried; no more progress possible
@@ -1091,12 +1098,13 @@ impl Dht {
                 t: tx.to_be_bytes()[2..].to_vec(),
                 body: KrpcBody::Query { q, args },
             };
-            self.lookups[idx].queried.push(node.id);
+            let id = node.id;
             if !self.push_pending(
                 tx,
                 Pending {
                     node,
                     query: encode(&msg),
+                    ready_to_send: true,
                     sent_at: now,
                     retries: 0,
                     kind: PendingKind::Lookup,
@@ -1105,6 +1113,7 @@ impl Dht {
             ) {
                 return false;
             }
+            self.lookups[idx].queried.push(id);
         }
         false
     }
@@ -1117,14 +1126,14 @@ impl Dht {
     pub fn outgoing(&mut self) -> Vec<(NetAddr, Vec<u8>)> {
         const MAX_OUTGOING_PER_TICK: usize = 16;
         let mut out = Vec::with_capacity(MAX_OUTGOING_PER_TICK.min(self.pending.len()));
-        let txs: Vec<u32> = self.pending.keys().copied().collect();
-        for tx in txs {
-            if out.len() >= MAX_OUTGOING_PER_TICK {
-                break;
-            }
-            if let Some(p) = self.pending.get(&tx) {
-                out.push((p.node.addr, p.query.clone()));
-            }
+        for p in self
+            .pending
+            .values_mut()
+            .filter(|p| p.ready_to_send)
+            .take(MAX_OUTGOING_PER_TICK)
+        {
+            p.ready_to_send = false;
+            out.push((p.node.addr, p.query.clone()));
         }
         out
     }
@@ -1247,14 +1256,26 @@ impl Dht {
                 }
             }
             KrpcBody::Response { id, resp, ip } => {
+                let tx = tx_of(&msg.t);
+                if msg.t.len() != 2 || !self.pending.get(&tx).is_some_and(|p| p.node.addr == from) {
+                    return Ok(DatagramOutcome::None);
+                }
                 self.table.on_response(&id, from, now);
                 if let Some(ipv) = ip {
                     self.observe_external(&ipv, from, now);
                 }
-                let tx = tx_of(&msg.t);
                 if let Some(p) = self.pending.remove(&tx) {
                     match p.kind {
                         PendingKind::Ping => {}
+                        PendingKind::Bootstrap => {
+                            if let Resp::FindNode { nodes, .. } = resp {
+                                for contact in nodes {
+                                    if contact.id != NodeId::ZERO && contact.addr != from {
+                                        self.table.insert(contact, now);
+                                    }
+                                }
+                            }
+                        }
                         PendingKind::Lookup => {
                             self.consume_lookup_response(&p.node, resp, p.lookup_target, now);
                         }
@@ -1265,6 +1286,9 @@ impl Dht {
             }
             KrpcBody::Error { .. } => {
                 let tx = tx_of(&msg.t);
+                if msg.t.len() != 2 || !self.pending.get(&tx).is_some_and(|p| p.node.addr == from) {
+                    return Ok(DatagramOutcome::None);
+                }
                 if let Some(p) = self.pending.remove(&tx) {
                     self.table.on_failure(&p.node.id, now);
                 }
@@ -1322,12 +1346,13 @@ impl Dht {
             {
                 let entry = self.peer_cache.entry(tid).or_default();
                 for v in &values {
-                    if !entry.contains(v) {
-                        entry.push(*v);
+                    if let Some(pos) = entry.iter().position(|p| p == v) {
+                        entry.remove(pos);
                     }
+                    entry.push(*v);
                 }
                 if entry.len() > Self::PEER_CACHE_MAX_PER_HASH {
-                    entry.truncate(Self::PEER_CACHE_MAX_PER_HASH);
+                    entry.drain(..entry.len() - Self::PEER_CACHE_MAX_PER_HASH);
                 }
             }
             while self.peer_cache.len() > Self::PEER_CACHE_MAX_HASHES {
@@ -1349,16 +1374,12 @@ impl Dht {
             if l.kind != LookupKind::GetPeers || l.target != info_hash || l.done {
                 continue;
             }
-            for (addr, token) in l.token_nodes.iter().take(20) {
-                targets.push((*addr, token.clone(), l.announce_port));
+            for (addr, token) in l.token_nodes.drain(..) {
+                targets.push((addr, token, l.announce_port));
             }
             break;
         }
         for (addr, token, port) in targets {
-            if self.announced.contains(&addr) {
-                continue;
-            }
-            self.announced.push(addr);
             let tx = self.next_tx();
             let args = Args {
                 id: self.id,
@@ -1385,6 +1406,7 @@ impl Dht {
                         failed: 0,
                     },
                     query: encode(&msg),
+                    ready_to_send: true,
                     sent_at: now,
                     retries: 0,
                     kind: PendingKind::Announce,
@@ -1411,6 +1433,19 @@ impl Dht {
             }
         }
         out
+    }
+
+    pub(crate) fn cached_peers(&self, info_hash: &[u8; 20]) -> &[NetAddr] {
+        self.peer_cache
+            .get(info_hash)
+            .map(Vec::as_slice)
+            .or_else(|| {
+                self.lookups
+                    .iter()
+                    .find(|l| l.kind == LookupKind::GetPeers && l.target == *info_hash)
+                    .map(|l| l.values.as_slice())
+            })
+            .unwrap_or_default()
     }
 
     /// Active lookups count.
@@ -1552,13 +1587,13 @@ fn observed_compact(from: &NetAddr) -> Option<Vec<u8>> {
             }) {
                 return None;
             }
-            Some(ip.to_vec())
+            Some(compact_endpoint(from))
         }
         NetAddr::V6(ip, _) => {
             if !is_routable(&ip) {
                 return None;
             }
-            Some(ip.to_vec())
+            Some(compact_endpoint(from))
         }
     }
 }
@@ -1651,10 +1686,20 @@ mod tests {
                     values: vec![NetAddr::V4([1, 2, 3, 4], 6881)],
                     nodes: Vec::new(),
                 },
-                ip: Some(vec![203, 0, 113, 9]),
+                ip: Some(vec![203, 0, 113, 9, 0x1a, 0xe1]),
             },
         };
         let bytes = encode(&msg);
+        let wire = crate::bencode::BVal::parse(&bytes).unwrap();
+        let dict = wire.as_dict().unwrap();
+        assert_eq!(dict[&b"ip"[..]].as_bytes().unwrap().len(), 6);
+        assert_eq!(
+            dict[&b"r"[..]].as_dict().unwrap()[&b"values"[..]]
+                .as_list()
+                .unwrap()
+                .len(),
+            1
+        );
         let dec = decode(&bytes).unwrap();
         match dec.body {
             KrpcBody::Response {
@@ -1664,10 +1709,38 @@ mod tests {
             } => {
                 assert_eq!(token, b"tok123");
                 assert_eq!(values, vec![NetAddr::V4([1, 2, 3, 4], 6881)]);
-                assert_eq!(ip, Some(vec![203, 0, 113, 9]));
+                assert_eq!(ip, Some(vec![203, 0, 113, 9, 0x1a, 0xe1]));
             }
             _ => panic!("wrong body"),
         }
+    }
+
+    #[test]
+    fn persisted_contacts_keep_address_family_and_fill_the_requested_limit() {
+        let mut rng = Rng::from_seed([5; 32]);
+        let mut d = Dht::new(NodeId([1; 20]), 6881, &mut rng);
+        let v6 = NetAddr::V6([0x20; 16], 51413);
+        let v4 = NetAddr::v4(192, 0, 2, 3, 6881);
+        // Both contacts share a bucket. A cold restart needs both endpoints.
+        d.table.on_response(&NodeId([0x80; 20]), v4, 0);
+        d.table.on_response(&NodeId([0x81; 20]), v6, 0);
+        assert!(d.export_nodes(0).is_empty());
+        assert_eq!(d.export_nodes(1).len(), 1);
+        let mut entries = d.export_nodes(160);
+        assert_eq!(entries.len(), 2);
+        // Earlier releases could store IPv6 entries as an all-zero IPv4 endpoint.
+        let mut bad = vec![0; 26];
+        bad[..20].fill(3);
+        entries.push(bad);
+        let mut restored = Dht::new(d.id, 6881, &mut rng);
+        assert_eq!(restored.import_nodes(&entries, 1), 2);
+        let contacts = restored.table().closest(&d.id, 8);
+        assert!(contacts
+            .iter()
+            .any(|n| n.addr == v6 && n.id == NodeId([0x81; 20])));
+        assert!(contacts
+            .iter()
+            .any(|n| n.addr == v4 && n.id == NodeId([0x80; 20])));
     }
 
     #[test]
@@ -1675,6 +1748,11 @@ mod tests {
         let mut rng = Rng::from_seed([5u8; 32]);
         let id = NodeId::random(&mut rng);
         let mut t = RoutingTable::new(id, K);
+        for prefix in 0..160 {
+            let mut neighbor = id;
+            neighbor.0[prefix / 8] ^= 0x80 >> (prefix % 8);
+            assert_eq!(t.bucket_index(&neighbor), prefix);
+        }
         for i in 0..30u8 {
             t.insert(
                 NodeEntry {
@@ -1739,8 +1817,9 @@ mod tests {
         // bob learns alice through a bootstrap ping
         alice.bootstrap(&[bob_addr], 0);
         for (addr, payload) in alice.outgoing() {
-            if let Ok(DatagramOutcome::Reply(reply)) = bob.handle_datagram(addr, &payload, 0) {
-                alice.handle_datagram(alice_addr, &reply, 0).unwrap();
+            if let Ok(DatagramOutcome::Reply(reply)) = bob.handle_datagram(alice_addr, &payload, 0)
+            {
+                alice.handle_datagram(addr, &reply, 0).unwrap();
             }
         }
         assert!(bob.table().contains(&alice.id));
@@ -1750,11 +1829,15 @@ mod tests {
         bob.tick(2); // drive the lookup so pending queries exist
         let out = bob.outgoing();
         assert!(!out.is_empty());
+        bob.tick(3);
+        assert!(bob.outgoing().is_empty());
+        assert_eq!(bob.active_lookups(), 1);
 
         // relay bob's queries to alice, collect replies
         let mut alice_replies: Vec<(NetAddr, Vec<u8>)> = Vec::new();
         for (addr, payload) in out {
-            if let Ok(DatagramOutcome::Reply(reply)) = alice.handle_datagram(addr, &payload, 2) {
+            if let Ok(DatagramOutcome::Reply(reply)) = alice.handle_datagram(bob_addr, &payload, 2)
+            {
                 alice_replies.push((addr, reply));
             }
         }
@@ -1769,9 +1852,10 @@ mod tests {
         assert!(!out2.is_empty());
         // alice must accept bob's announce (valid token)
         let mut accepted = false;
-        for (addr, payload) in out2 {
-            if let Ok(DatagramOutcome::Reply(_)) = alice.handle_datagram(addr, &payload, 3) {
-                accepted = true;
+        for (_, payload) in out2 {
+            if let Ok(DatagramOutcome::Reply(reply)) = alice.handle_datagram(bob_addr, &payload, 3)
+            {
+                accepted |= matches!(decode(&reply).unwrap().body, KrpcBody::Response { .. });
             }
         }
         assert!(accepted);
@@ -1796,8 +1880,9 @@ mod tests {
 
         alice.bootstrap(&[bob_addr], 3);
         for (addr, payload) in alice.outgoing() {
-            if let Ok(DatagramOutcome::Reply(reply)) = bob.handle_datagram(addr, &payload, 3) {
-                alice.handle_datagram(alice_addr, &reply, 3).unwrap();
+            if let Ok(DatagramOutcome::Reply(reply)) = bob.handle_datagram(alice_addr, &payload, 3)
+            {
+                alice.handle_datagram(addr, &reply, 3).unwrap();
             }
         }
         assert!(bob.table().contains(&alice.id));
@@ -1881,8 +1966,9 @@ mod tests {
         // bob learns alice (bootstrap ping).
         alice.bootstrap(&[bob_addr], 1);
         for (addr, payload) in alice.outgoing() {
-            if let Ok(DatagramOutcome::Reply(reply)) = bob.handle_datagram(addr, &payload, 1) {
-                alice.handle_datagram(alice_addr, &reply, 1).unwrap();
+            if let Ok(DatagramOutcome::Reply(reply)) = bob.handle_datagram(alice_addr, &payload, 1)
+            {
+                alice.handle_datagram(addr, &reply, 1).unwrap();
             }
         }
         // alice stores a peer for ih (the seed announces to alice).
@@ -1950,8 +2036,8 @@ mod tests {
             KrpcBody::Response { ip, .. } => {
                 assert_eq!(
                     ip,
-                    Some(vec![203, 0, 113, 9]),
-                    "BEP-42 ip must be the observed source"
+                    Some(vec![203, 0, 113, 9, 0x9c, 0x40]),
+                    "the compact endpoint must include the observed source port"
                 );
             }
             _ => panic!("expected response"),
@@ -2059,6 +2145,8 @@ mod tests {
         let mut rng = Rng::from_seed([41u8; 32]);
         let mut dht = Dht::new(NodeId::random(&mut rng), 6881, &mut rng);
         let seed = NetAddr::V4([1, 2, 3, 4], 6881);
+        let hash = [0xab; 20];
+        dht.get_peers(hash, 6881, 0);
         // A resolved domain node enters the routing table BEFORE any reply.
         dht.bootstrap(&[seed], 0);
         assert_eq!(
@@ -2066,8 +2154,47 @@ mod tests {
             1,
             "resolved bootstrap node must be in the table right away"
         );
-        // And a ping is on the wire for it.
-        assert_eq!(dht.outgoing().len(), 1);
+        let outgoing = dht.outgoing();
+        assert_eq!(outgoing.len(), 1);
+        let query = decode(&outgoing[0].1).unwrap();
+        assert!(
+            matches!(query.body, KrpcBody::Query { q: "find_node", args } if args.target == Some(dht.id))
+        );
+        dht.bootstrap(&[seed], 1);
+        assert!(dht.outgoing().is_empty());
+        let router = NodeId([1; 20]);
+        let next = NodeId([2; 20]);
+        let next_addr = NetAddr::v4(2, 3, 4, 5, 6882);
+        let reply = KrpcMsg {
+            t: query.t,
+            body: KrpcBody::Response {
+                id: router,
+                ip: None,
+                resp: Resp::FindNode {
+                    id: router,
+                    nodes: vec![NodeEntry {
+                        id: next,
+                        addr: next_addr,
+                        last_seen: 0,
+                        failed: 0,
+                    }],
+                },
+            },
+        };
+        let data = encode(&reply);
+        dht.handle_datagram(next_addr, &data, 2).unwrap();
+        let mut unmatched = reply;
+        unmatched.t[0] ^= 1;
+        dht.handle_datagram(seed, &encode(&unmatched), 2).unwrap();
+        assert_eq!(dht.table().real_size(), 0);
+        dht.handle_datagram(seed, &data, 2).unwrap();
+        assert!(dht.table().contains(&router) && dht.table().contains(&next));
+        dht.tick(3);
+        assert!(dht.outgoing().into_iter().any(|(addr, packet)| {
+            addr == next_addr
+                && matches!(decode(&packet).unwrap().body,
+                KrpcBody::Query { q: "get_peers", args } if args.info_hash == Some(hash))
+        }));
     }
 
     #[test]
@@ -2079,7 +2206,7 @@ mod tests {
         // alice bootstraps: bob enters her table with a ZERO placeholder id.
         alice.bootstrap(&[bob_addr], 0);
         assert_eq!(alice.table().size(), 1);
-        // bob answers the ping with his real id.
+        // Bob answers the bootstrap query with his real ID.
         for (addr, payload) in alice.outgoing() {
             if let Ok(DatagramOutcome::Reply(reply)) = bob.handle_datagram(addr, &payload, 0) {
                 alice

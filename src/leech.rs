@@ -580,7 +580,7 @@ pub fn attribute_corruption(
     let total = total_blocks.max(1);
     let mut out: Vec<(ConnId, u32)> = Vec::new();
     for (c, n) in suppliers {
-        let frac = n.saturating_mul(100) / total;
+        let frac = u64::from(*n) * 100 / u64::from(total);
         let pen = if frac >= 50 {
             2
         } else if frac >= 20 {
@@ -812,7 +812,7 @@ fn hard_blocked(cfg: &LeechConfig, v: &PeerChokeView) -> bool {
 /// reciprocity penalties so newcomers can warm up; the reward is
 /// **clamped** ([`LeechConfig::max_reciprocity_reward`]) so lifetime bytes
 /// never shield behavioral penalties. The identity hard block
-/// ([`Self::hard_blocked`]) applies only to contributing-less internet
+/// (`hard_blocked`) applies only to non-contributing internet
 /// leech clients past probation — local/LSD peers are exempt.
 pub fn choke_score(cfg: &LeechConfig, seeding: bool, v: &PeerChokeView) -> i64 {
     if hard_blocked(cfg, v) {

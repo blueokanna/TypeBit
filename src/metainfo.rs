@@ -208,15 +208,68 @@ pub struct PieceInfo {
 }
 
 impl Torrent {
+    pub(crate) fn validate_layout(&self) -> Result<()> {
+        if !(1..=1 << 26).contains(&self.piece_length)
+            || self.files.len() > MAX_FILES
+            || payload_size(&self.files)? != self.total_size
+        {
+            return Err(Error::MetaInfo);
+        }
+        let count = match self.kind {
+            TorrentKind::V1 => self.total_size.div_ceil(self.piece_length.into()),
+            _ => {
+                if !self.piece_length.is_power_of_two() || self.piece_length < BLOCK_LEN {
+                    return Err(Error::MetaInfo);
+                }
+                self.files
+                    .iter()
+                    .map(|f| f.length.div_ceil(self.piece_length.into()))
+                    .sum()
+            }
+        };
+        if count > MAX_PIECES.into()
+            || (self.kind != TorrentKind::V2
+                && self.v1_hashes.as_ref().map(Vec::len) != Some(count as usize))
+            || (self.kind != TorrentKind::V1
+                && self.v2_hashes.as_ref().map(Vec::len) != Some(count as usize))
+        {
+            return Err(Error::MetaInfo);
+        }
+        let mut paths = alloc::collections::BTreeSet::new();
+        for f in &self.files {
+            if f.path.is_empty() || f.path.iter().any(|part| sanitize_component(part) != *part) {
+                return Err(Error::MetaInfo);
+            }
+            if !paths.insert(f.display_path().to_lowercase()) {
+                return Err(Error::MetaInfo);
+            }
+        }
+        for path in &paths {
+            if path
+                .match_indices('/')
+                .any(|(i, _)| paths.contains(&path[..i]))
+            {
+                return Err(Error::MetaInfo);
+            }
+        }
+        Ok(())
+    }
+
     /// Parse a `.torrent` file from bytes.
     pub fn from_bytes(data: &[u8]) -> Result<Torrent> {
+        Self::parse_with_layers(data, Vec::new(), None)
+    }
+
+    fn parse_with_layers(
+        data: &[u8],
+        supplied: Vec<(InfoHash, Vec<[u8; 32]>)>,
+        swarm: Option<InfoHash>,
+    ) -> Result<Torrent> {
         let root = BVal::parse(data)?;
         let dict = root.as_dict().ok_or(Error::MetaInfo)?;
 
         let info = dict.get(&b"info"[..]).ok_or(Error::MetaInfo)?;
         // capture raw info bytes for infohash
-        let mut p = Parser::new(data);
-        let _ = p.value(0)?;
         let info_raw = capture_info_raw(data)?;
 
         let info_dict = info.as_dict().ok_or(Error::MetaInfo)?;
@@ -226,17 +279,28 @@ impl Torrent {
             .and_then(|v| v.as_int())
             .unwrap_or(1);
 
+        // A btih-only hybrid magnet uses the v1 layout and SHA-1 pieces
+        // from the same authenticated info dictionary.
+        let meta_version = if meta_version == 2 && swarm.is_some_and(|h| h.is_v1()) {
+            1
+        } else {
+            meta_version
+        };
+
         let name = info_dict
             .get(&b"name"[..])
             .and_then(|v| v.as_bytes())
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
 
-        let piece_length = info_dict
-            .get(&b"piece length"[..])
-            .and_then(|v| v.as_int())
-            .ok_or(Error::MetaInfo)? as u32;
-        if piece_length == 0 {
+        let piece_length = u32::try_from(
+            info_dict
+                .get(&b"piece length"[..])
+                .and_then(|v| v.as_int())
+                .ok_or(Error::MetaInfo)?,
+        )
+        .map_err(|_| Error::MetaInfo)?;
+        if !(1..=1 << 26).contains(&piece_length) || !matches!(meta_version, 1 | 2) {
             return Err(Error::MetaInfo);
         }
 
@@ -318,9 +382,9 @@ impl Torrent {
                 h.copy_from_slice(c);
                 hashes.push(h);
             }
-            let total: u64 = files.iter().map(|f| f.length).sum();
-            if total > MAX_TOTAL_SIZE {
-                return Err(Error::TooLarge);
+            let total = payload_size(&files)?;
+            if total.div_ceil(piece_length as u64) != hashes.len() as u64 {
+                return Err(Error::MetaInfo);
             }
             (files, Some(hashes), None, Vec::new(), total)
         } else {
@@ -334,12 +398,9 @@ impl Torrent {
             if files.len() > MAX_FILES {
                 return Err(Error::TooLarge);
             }
-            let total: u64 = files.iter().map(|f| f.length).sum();
-            if total > MAX_TOTAL_SIZE {
-                return Err(Error::TooLarge);
-            }
+            let total = payload_size(&files)?;
             // piece layers
-            let mut piece_layers = Vec::new();
+            let mut piece_layers = supplied;
             if let Some(pl) = dict.get(&b"piece layers"[..]).and_then(|v| v.as_dict()) {
                 for (root_bytes, hashes) in pl {
                     let mut root = [0u8; 32];
@@ -365,7 +426,7 @@ impl Torrent {
             // v1 pieces (hybrid)
             let v1_hashes =
                 if let Some(pieces) = info_dict.get(&b"pieces"[..]).and_then(|v| v.as_bytes()) {
-                    if pieces.len() % 20 != 0 {
+                    if pieces.len() != v2_hashes.len() * 20 {
                         return Err(Error::MetaInfo);
                     }
                     let mut hs = Vec::with_capacity(pieces.len() / 20);
@@ -393,6 +454,9 @@ impl Torrent {
         } else {
             InfoHash::v2(Sha256::digest(&info_raw))
         };
+        if swarm.is_some_and(|expected| expected != info_hash) {
+            return Err(Error::HashMismatch);
+        }
 
         let announce = dict
             .get(&b"announce"[..])
@@ -415,7 +479,9 @@ impl Torrent {
             }
         }
         let mut web_seeds = Vec::new();
-        if let Some(ul) = dict.get(&b"url-list"[..]).and_then(|v| v.as_list()) {
+        if let Some(url) = dict.get(&b"url-list"[..]).and_then(|v| v.as_bytes()) {
+            web_seeds.push(url.to_vec());
+        } else if let Some(ul) = dict.get(&b"url-list"[..]).and_then(|v| v.as_list()) {
             for u in ul {
                 if let Some(b) = u.as_bytes() {
                     web_seeds.push(b.to_vec());
@@ -435,7 +501,7 @@ impl Torrent {
             .unwrap_or(0)
             != 0;
 
-        Ok(Torrent {
+        let torrent = Torrent {
             name,
             piece_length,
             total_size: total,
@@ -459,7 +525,9 @@ impl Torrent {
                 .and_then(|v| v.as_bytes())
                 .map(|b| b.to_vec()),
             creation_date: dict.get(&b"creation date"[..]).and_then(|v| v.as_int()),
-        })
+        };
+        torrent.validate_layout()?;
+        Ok(torrent)
     }
 
     /// Number of pieces.
@@ -577,31 +645,50 @@ impl Torrent {
     /// For v2, computes the piece's block Merkle root per BEP-52.
     pub fn verify_piece(&self, index: u32, data: &[u8]) -> Result<()> {
         let pi = self.piece_info(index)?;
-        if data.len() as u32 != pi.len {
+        if data.len() != pi.len as usize {
             return Err(Error::Range);
         }
-        match self.kind {
-            TorrentKind::V1 => {
-                let h = Sha1::digest(data);
-                let expect = self.piece_hash(index).ok_or(Error::Range)?;
-                if h != expect[..20] {
-                    return Err(Error::HashMismatch);
-                }
-            }
-            _ => {
-                let blocks: Vec<[u8; 32]> = data
-                    .chunks(BLOCK_LEN as usize)
-                    .map(Sha256::digest)
-                    .collect();
-                let root = merkle_root(&blocks);
-                let expect = self.piece_hash(index).ok_or(Error::Range)?;
-                if root != expect[..32] {
-                    return Err(Error::HashMismatch);
-                }
-            }
+        let expect = self.piece_hash(index).ok_or(Error::Range)?;
+        if !crate::verify::verify_piece(
+            self.hash_kind_for_file(pi.file as usize),
+            pi.len,
+            data,
+            expect,
+        ) {
+            return Err(Error::HashMismatch);
         }
         Ok(())
     }
+
+    /// Piece indices touching each payload file in storage order.
+    pub(crate) fn file_piece_ranges(&self) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
+        let pl = self.piece_length as u64;
+        self.files.iter().scan(0u64, move |offset, file| {
+            let first = *offset / pl;
+            *offset += file.length;
+            let end = offset.div_ceil(pl);
+            if self.kind != TorrentKind::V1 {
+                *offset = end * pl;
+            }
+            Some(first as usize..if file.length == 0 { first } else { end } as usize)
+        })
+    }
+
+    pub(crate) fn hash_kind_for_file(&self, file: usize) -> crate::verify::HashKind {
+        if self.kind != TorrentKind::V1 && self.files[file].length > self.piece_length as u64 {
+            crate::verify::HashKind::Sha256PieceLayer(self.piece_length / BLOCK_LEN)
+        } else {
+            self.kind.into()
+        }
+    }
+}
+
+fn payload_size(files: &[FileEntry]) -> Result<u64> {
+    files.iter().try_fold(0u64, |sum, file| {
+        sum.checked_add(file.length)
+            .filter(|n| *n <= MAX_TOTAL_SIZE)
+            .ok_or(Error::TooLarge)
+    })
 }
 
 /// Absolute payload offset of a file-relative piece.
@@ -650,18 +737,35 @@ fn sanitize_component(c: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(c.len());
     for &b in c {
         out.push(match b {
-            b'/' | b'\\' | b':' => b'_',
+            0..=31 | b'/' | b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*' => b'_',
             _ => b,
         });
     }
-    if out.is_empty() || out == b"." || out == b".." {
-        out = b"_".to_vec();
+    while matches!(out.last(), Some(b'.' | b' ')) {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push(b'_');
+    }
+    let stem = out
+        .split(|b| *b == b'.')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii_end();
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_slice(),
+        b"CON" | b"PRN" | b"AUX" | b"NUL" | b"CONIN$" | b"CONOUT$"
+    ) || (upper.starts_with(b"COM") || upper.starts_with(b"LPT"))
+        && matches!(&upper[3..], [b'0'..=b'9'] | [0xc2, 0xb9 | 0xb2 | 0xb3])
+    {
+        out.insert(0, b'_');
     }
     out
 }
 
 /// Recursively parse a v2 file tree dict.
-fn parse_v2_tree(
+pub(crate) fn parse_v2_tree(
     node: &BTreeMap<Vec<u8>, BVal>,
     prefix: &mut Vec<Vec<u8>>,
     out: &mut Vec<FileEntry>,
@@ -670,6 +774,9 @@ fn parse_v2_tree(
         let d = v.as_dict().ok_or(Error::MetaInfo)?;
         let clean = sanitize_component(name);
         if let Some(file_meta) = d.get(&b""[..]) {
+            if out.len() >= MAX_FILES || d.len() != 1 {
+                return Err(Error::MetaInfo);
+            }
             let meta = file_meta.as_dict().ok_or(Error::MetaInfo)?;
             let len = meta
                 .get(&b"length"[..])
@@ -710,38 +817,73 @@ fn build_v2_piece_hashes(
     layers: &[(InfoHash, Vec<[u8; 32]>)],
 ) -> Result<Vec<[u8; 32]>> {
     let pl = piece_length as u64;
+    let mut remaining: BTreeMap<_, _> = layers
+        .iter()
+        .map(|(root, hashes)| (root.full(), hashes))
+        .collect();
+    if remaining.len() != layers.len() {
+        return Err(Error::MetaInfo);
+    }
+    let mut validated = BTreeMap::new();
+    let mut pad = [0; 32];
+    for _ in 0..(piece_length / BLOCK_LEN).trailing_zeros() {
+        pad = Sha256::digest2(&pad, &pad);
+    }
     let mut out = Vec::new();
     for f in files {
         if f.length == 0 {
             continue;
         }
-        let root = match f.root {
-            Some(r) => r,
-            None => continue,
-        };
-        let found = layers.iter().find(|(r, _)| r.as_bytes() == &root[..]);
-        match found {
-            Some((_, hashes)) => {
-                let np = f.length.div_ceil(pl) as usize;
-                if hashes.len() != np {
-                    return Err(Error::MetaInfo);
-                }
-                out.extend_from_slice(hashes);
-            }
-            None => {
-                // fall back to computing piece hashes from the file merkle root
-                // (only possible if we could reconstruct leaves, which we cannot
-                // from the root alone) → derive per-piece roots is not possible;
-                // treat as empty.
+        let root = f.root.ok_or(Error::MetaInfo)?;
+        let count = f.length.div_ceil(pl);
+        if count + out.len() as u64 > MAX_PIECES as u64 {
+            return Err(Error::TooLarge);
+        }
+        if count == 1 {
+            out.push(root);
+            continue;
+        }
+        if let Some(hashes) = remaining.remove(&root) {
+            if hashes.len() as u64 != count
+                || padded_root(hashes.clone(), count.next_power_of_two() as usize, pad) != root
+            {
                 return Err(Error::MetaInfo);
             }
+            validated.insert(root, hashes);
         }
+        let hashes = validated
+            .get(&root)
+            .filter(|h| h.len() as u64 == count)
+            .ok_or(Error::MetaInfo)?;
+        out.extend_from_slice(hashes);
+    }
+    if !remaining.is_empty() {
+        return Err(Error::MetaInfo);
     }
     Ok(out)
 }
 
-/// BEP-52 Merkle root over block hashes: parents hash the concatenation of
-/// children; a lone child is promoted unchanged.
+/// Reduce a BEP-52 tree at a given layer, padding missing subtrees at their own height.
+pub(crate) fn padded_root(
+    mut hashes: Vec<[u8; 32]>,
+    mut width: usize,
+    mut pad: [u8; 32],
+) -> [u8; 32] {
+    while width > 1 {
+        if hashes.len() % 2 == 1 {
+            hashes.push(pad);
+        }
+        for i in 0..hashes.len() / 2 {
+            hashes[i] = Sha256::digest2(&hashes[i * 2], &hashes[i * 2 + 1]);
+        }
+        hashes.truncate(hashes.len() / 2);
+        pad = Sha256::digest2(&pad, &pad);
+        width /= 2;
+    }
+    hashes.first().copied().unwrap_or(pad)
+}
+
+/// Receipt batch Merkle root. A lone child is promoted unchanged.
 pub fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
     if leaves.is_empty() {
         return [0u8; 32];
@@ -779,11 +921,19 @@ impl Torrent {
     /// Construct a torrent from a raw bencoded `info` dictionary (fetched
     /// from peers via BEP-9 metadata exchange).
     pub fn from_info(info_raw: &[u8]) -> Result<Torrent> {
+        Self::from_info_and_layers(info_raw, Vec::new(), None)
+    }
+
+    pub(crate) fn from_info_and_layers(
+        info_raw: &[u8],
+        layers: Vec<(InfoHash, Vec<[u8; 32]>)>,
+        swarm: Option<InfoHash>,
+    ) -> Result<Torrent> {
         let mut wrapper = Vec::with_capacity(info_raw.len() + 8);
         wrapper.extend_from_slice(b"d4:info");
         wrapper.extend_from_slice(info_raw);
         wrapper.push(b'e');
-        Torrent::from_bytes(&wrapper)
+        Torrent::parse_with_layers(&wrapper, layers, swarm)
     }
 
     /// A zero-content placeholder used before metadata arrives (keeps the
@@ -848,7 +998,7 @@ mod tests {
         let info = dict(vec![
             (b"name", bytes("root")),
             (b"piece length", int(16 * 1024)),
-            (b"pieces", bytes(vec![0u8; 40])),
+            (b"pieces", bytes(vec![0u8; 20])),
             (
                 b"files",
                 list(vec![
@@ -951,12 +1101,10 @@ mod tests {
     #[test]
     fn v2_layout_does_not_cross_files() {
         // two files: 10KiB and 30KiB, piece 16KiB → file0:1 piece(10KiB), file1:2 pieces(16+14KiB)
-        let pl = dict(vec![
-            (b"root1", bytes(vec![0u8; 32])),
-            (b"root2", bytes(vec![1u8; 32])),
-        ]);
-        let _ = pl;
-        // Build a v2 torrent by hand with piece layers.
+        let first = vec![3; 10240];
+        let second = vec![4; 30720];
+        let leaves: Vec<_> = second.chunks(16384).map(Sha256::digest).collect();
+        let root = Sha256::digest2(&leaves[0], &leaves[1]);
         let info = dict(vec![
             (b"name", bytes("dir")),
             (b"meta version", int(2)),
@@ -970,7 +1118,7 @@ mod tests {
                             b"",
                             dict(vec![
                                 (b"length", int(10240)),
-                                (b"pieces root", bytes(vec![0xAA; 32])),
+                                (b"pieces root", bytes(Sha256::digest(&first))),
                             ]),
                         )]),
                     ),
@@ -978,24 +1126,14 @@ mod tests {
                         b"b.bin",
                         dict(vec![(
                             b"",
-                            dict(vec![
-                                (b"length", int(30720)),
-                                (b"pieces root", bytes(vec![0xBB; 32])),
-                            ]),
+                            dict(vec![(b"length", int(30720)), (b"pieces root", bytes(root))]),
                         )]),
                     ),
                 ]),
             ),
         ]);
-        // piece layers: file0 root → 1 hash; file1 root → 2 hashes
-        let mut pl0 = Vec::new();
-        let mut pl1 = Vec::new();
-        pl0.extend_from_slice(&[0u8; 32]);
-        pl1.extend_from_slice(&[1u8; 32]);
-        pl1.extend_from_slice(&[2u8; 32]);
         let mut piece_layers = alloc::collections::BTreeMap::new();
-        piece_layers.insert(vec![0xAAu8; 32], bytes(pl0));
-        piece_layers.insert(vec![0xBBu8; 32], bytes(pl1));
+        piece_layers.insert(root.to_vec(), bytes(leaves.concat()));
         let t = dict(vec![
             (b"announce", bytes("http://t.example/announce")),
             (b"info", info),
@@ -1013,5 +1151,11 @@ mod tests {
         assert_eq!((p1.file, p1.len), (1, 16384));
         let p2 = tor.piece_info(2).unwrap();
         assert_eq!((p2.file, p2.len), (1, 14336));
+        tor.verify_piece(0, &first).unwrap();
+        tor.verify_piece(1, &second[..16384]).unwrap();
+        tor.verify_piece(2, &second[16384..]).unwrap();
+        let pos = data.windows(64).position(|w| w == leaves.concat()).unwrap();
+        data[pos] ^= 1;
+        assert!(Torrent::from_bytes(&data).is_err());
     }
 }

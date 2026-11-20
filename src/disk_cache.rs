@@ -97,7 +97,7 @@ impl DiskCache {
                 1,
                 (budget / crate::consts::BLOCK_LEN as u64) as usize,
             ),
-            tick_down_budget: 0,
+            tick_down_budget: u64::MAX,
             stats: CacheStats::default(),
         }
     }
@@ -193,9 +193,11 @@ impl DiskCache {
         if data.is_empty() {
             return Ok(());
         }
+        let end = offset.checked_add(data.len() as u64).ok_or(Error::Range)?;
         // if a single write exceeds the whole budget, bypass cache
         if data.len() as u64 > self.budget {
             self.flush(host)?;
+            self.invalidate_clean(disk, offset, end);
             host.disk_write(disk, offset, data)?;
             self.stats.write_ops += 1;
             self.stats.write_bytes += data.len() as u64;
@@ -209,66 +211,37 @@ impl DiskCache {
                 break;
             }
         }
-        self.insert_coalesced(disk, offset, data);
+        self.invalidate_clean(disk, offset, end);
+        self.insert_coalesced(disk, offset, end, data);
         Ok(())
     }
 
     /// Coalesce `data` at `offset` into the dirty map, merging with
     /// adjacent entries.
-    fn insert_coalesced(&mut self, disk: DiskId, offset: u64, data: &[u8]) {
-        // exact same start → replace (fresher data wins)
-        if let Some(existing) = self.dirty.get_mut(&(disk, offset)) {
-            let old_len = existing.len();
-            self.used -= old_len as u64;
-            existing.clear();
-            existing.extend_from_slice(data);
-            self.used += data.len() as u64;
-            return;
+    fn insert_coalesced(&mut self, disk: DiskId, offset: u64, end: u64, data: &[u8]) {
+        let base = self
+            .dirty
+            .range((disk, 0)..=(disk, offset))
+            .next_back()
+            .filter(|((_, start), bytes)| start + bytes.len() as u64 >= offset)
+            .map_or(offset, |((_, start), _)| *start);
+        let mut merged = self.dirty.remove(&(disk, base)).unwrap_or_default();
+        let mut old_bytes = merged.len();
+        let write_end = (end - base) as usize;
+        merged.resize(merged.len().max(write_end), 0);
+        merged[(offset - base) as usize..write_end].copy_from_slice(data);
+        while let Some((&key, _)) = self.dirty.range((disk, offset)..=(disk, end)).next() {
+            let next = self.dirty.remove(&key).unwrap();
+            old_bytes += next.len();
+            let overlap = (end - key.1).min(next.len() as u64) as usize;
+            merged.extend_from_slice(&next[overlap..]);
         }
-        // predecessor ending exactly at `offset`
-        let mut mergeable_pred: Option<(DiskId, u64)> = None;
-        if let Some((&k, v)) = self.dirty.range(..(disk, offset)).next_back() {
-            if k.0 == disk && k.1 + v.len() as u64 == offset {
-                mergeable_pred = Some(k);
-            }
-        }
-        if let Some(k) = mergeable_pred {
-            let end = k.1 + self.dirty.get(&k).map(|v| v.len() as u64).unwrap_or(0);
-            // merge with a successor starting exactly at the extended end
-            let succ_data = self.dirty.get(&(disk, end)).cloned();
-            let has_succ = succ_data.is_some();
-            if has_succ {
-                let sd = succ_data.clone().unwrap();
-                self.dirty.remove(&(disk, end));
-                self.used -= sd.len() as u64;
-            }
-            let v = self.dirty.get_mut(&k).unwrap();
-            v.extend_from_slice(data);
-            self.used += data.len() as u64;
-            self.stats.bytes_coalesced += data.len() as u64;
+        if old_bytes > 0 {
             self.stats.ops_saved += 1;
-            if let Some(succ_data) = succ_data {
-                v.extend_from_slice(&succ_data);
-                self.used += succ_data.len() as u64;
-            }
-            return;
-        }
-        // successor starting exactly at `offset + len`
-        if let Some(succ) = self.dirty.get(&(disk, offset + data.len() as u64)) {
-            let mut merged = Vec::with_capacity(data.len() + succ.len());
-            merged.extend_from_slice(data);
-            merged.extend_from_slice(succ);
-            let succ_len = succ.len();
-            self.dirty.remove(&(disk, offset + data.len() as u64));
-            self.used -= succ_len as u64;
-            self.dirty.insert((disk, offset), merged);
-            self.used += data.len() as u64;
             self.stats.bytes_coalesced += data.len() as u64;
-            self.stats.ops_saved += 1;
-            return;
         }
-        self.dirty.insert((disk, offset), data.to_vec());
-        self.used += data.len() as u64;
+        self.used = self.used - old_bytes as u64 + merged.len() as u64;
+        self.dirty.insert((disk, base), merged);
     }
 
     /// Read-through: serve from dirty pages where possible, else disk.
@@ -279,6 +252,7 @@ impl DiskCache {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize> {
+        let end = offset.checked_add(buf.len() as u64).ok_or(Error::Range)?;
         let mut got = 0usize;
         let mut pos = offset;
         while got < buf.len() {
@@ -322,7 +296,16 @@ impl DiskCache {
                 continue;
             }
             // 3) read from disk (and populate the clean cache)
-            let n = host.disk_read(disk, pos, &mut buf[got..])?;
+            let disk_end = self
+                .dirty
+                .range((disk, pos)..(disk, end))
+                .next()
+                .map_or(end, |(k, _)| k.1);
+            let window = (disk_end - pos) as usize;
+            let n = host.disk_read(disk, pos, &mut buf[got..got + window])?;
+            if n > window {
+                return Err(Error::Io);
+            }
             if n == 0 {
                 break;
             }
@@ -339,42 +322,15 @@ impl DiskCache {
     /// over budget. Callers pass data that was just read from (or written
     /// to) disk so repeated upload reads stay in RAM.
     fn promote_clean(&mut self, disk: DiskId, offset: u64, data: &[u8]) {
-        if data.is_empty() {
+        if data.is_empty() || data.len() as u64 > Self::CLEAN_BUDGET {
             return;
         }
         self.lru_clock = self.lru_clock.wrapping_add(1);
-        // coalesce with an adjacent predecessor and/or successor so the LRU
-        // holds coarse runs (fewer entries, cheaper eviction scans)
-        let mut base = offset;
-        let mut merged: Vec<u8> = data.to_vec();
-        let at_capacity = self.clean.len() >= Self::CLEAN_MAX_ENTRIES;
-        if !at_capacity {
-            if let Some((&k, _)) = self
-                .clean
-                .range(..(disk, offset))
-                .next_back()
-                .filter(|((d, o), (v, _))| *d == disk && *o + v.len() as u64 == offset)
-            {
-                let v = self.clean.remove(&k).map(|(v, _)| v).unwrap();
-                self.clean_used -= v.len() as u64;
-                base = k.1;
-                let mut pred = v;
-                pred.extend_from_slice(&merged);
-                merged = pred;
-            }
-            if let Some((&k, _)) = self
-                .clean
-                .range((disk, base + merged.len() as u64)..=(disk, u64::MAX))
-                .next()
-                .filter(|((d, o), _)| *d == disk && *o == base + merged.len() as u64)
-            {
-                let v = self.clean.remove(&k).map(|(v, _)| v).unwrap();
-                self.clean_used -= v.len() as u64;
-                merged.extend_from_slice(&v);
-            }
-        }
+        self.invalidate_clean(disk, offset, offset + data.len() as u64);
         // evict LRU victims until under budget
-        while self.clean_used + merged.len() as u64 > Self::CLEAN_BUDGET && !self.clean.is_empty() {
+        while self.clean_used + data.len() as u64 > Self::CLEAN_BUDGET
+            || self.clean.len() >= Self::CLEAN_MAX_ENTRIES
+        {
             let victim = self
                 .clean
                 .iter()
@@ -389,9 +345,18 @@ impl DiskCache {
                 None => break,
             }
         }
-        if self.clean.len() < Self::CLEAN_MAX_ENTRIES {
-            self.clean_used += merged.len() as u64;
-            self.clean.insert((disk, base), (merged, self.lru_clock));
+        self.clean_used += data.len() as u64;
+        self.clean
+            .insert((disk, offset), (data.to_vec(), self.lru_clock));
+    }
+
+    pub(crate) fn invalidate_clean(&mut self, disk: DiskId, start: u64, end: u64) {
+        while let Some((&key, (bytes, _))) = self.clean.range((disk, 0)..(disk, end)).next_back() {
+            if key.1 + bytes.len() as u64 <= start {
+                break;
+            }
+            self.clean_used -= bytes.len() as u64;
+            self.clean.remove(&key);
         }
     }
 
@@ -411,19 +376,8 @@ impl DiskCache {
 
     /// Flush all dirty data for one file.
     pub fn flush_disk<H: Host>(&mut self, host: &mut H, disk: DiskId) -> Result<()> {
-        let keys: alloc::vec::Vec<(DiskId, u64)> = self
-            .dirty
-            .range((disk, 0)..=(disk, u64::MAX))
-            .map(|(k, _)| *k)
-            .collect();
-        for k in keys {
-            let data = self.dirty.remove(&k).ok_or(Error::Internal)?;
-            self.used -= data.len() as u64;
-            host.disk_write(k.0, k.1, &data)?;
-            self.stats.write_ops += 1;
-            self.stats.write_bytes += data.len() as u64;
-            // keep the just-written block resident for upload reads
-            self.promote_clean(k.0, k.1, &data);
+        while let Some((&key, _)) = self.dirty.range((disk, 0)..=(disk, u64::MAX)).next() {
+            self.flush_entry(host, key, u64::MAX)?;
         }
         Ok(())
     }
@@ -432,60 +386,62 @@ impl DiskCache {
     /// (or the cache is empty). Writes are merged across contiguous runs.
     fn flush_oldest<H: Host>(&mut self, host: &mut H, min_freed: u64) -> Result<u64> {
         let mut freed = 0u64;
-        // build a batch of contiguous runs from the oldest entries
-        let mut batch: Vec<(DiskId, u64, Vec<u8>)> = Vec::new();
-        let keys: alloc::vec::Vec<(DiskId, u64)> = self.dirty.keys().copied().collect();
-        for k in keys {
-            if freed >= min_freed {
+        while freed < min_freed {
+            let Some((&key, _)) = self.dirty.first_key_value() else {
                 break;
-            }
-            if let Some(data) = self.dirty.remove(&k) {
-                self.used -= data.len() as u64;
-                freed += data.len() as u64;
-                // merge with a previous contiguous run?
-                if let Some(last) = batch.last_mut() {
-                    if last.0 == k.0 && last.1 + last.2.len() as u64 == k.1 {
-                        last.2.extend_from_slice(&data);
-                        self.stats.ops_saved += 1;
-                        continue;
-                    }
-                }
-                batch.push((k.0, k.1, data));
-            }
-        }
-        for (d, o, data) in batch {
-            host.disk_write(d, o, &data)?;
-            // promote to the clean LRU so seeding/upload reads of these
-            // just-written blocks don't go back to the disk
-            self.promote_clean(d, o, &data);
-            self.stats.write_ops += 1;
-            self.stats.write_bytes += data.len() as u64;
+            };
+            freed += self.flush_entry(host, key, min_freed - freed)?;
         }
         Ok(freed)
+    }
+
+    fn flush_entry<H: Host>(
+        &mut self,
+        host: &mut H,
+        key: (DiskId, u64),
+        budget: u64,
+    ) -> Result<u64> {
+        let page = &self.dirty[&key];
+        let len = budget.min(page.len() as u64) as usize;
+        host.disk_write(key.0, key.1, &page[..len])?;
+        let mut page = self.dirty.remove(&key).unwrap();
+        if len < page.len() {
+            self.dirty
+                .insert((key.0, key.1 + len as u64), page.split_off(len));
+        }
+        self.used -= len as u64;
+        self.stats.write_ops += 1;
+        self.stats.write_bytes += len as u64;
+        self.promote_clean(key.0, key.1, &page);
+        Ok(len as u64)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::error::Error as E;
     use crate::platform::{ConnId, LogLevel, NetAddr};
     use alloc::collections::BTreeMap;
 
     /// In-memory host for tests.
-    struct MemHost {
+    pub(crate) struct MemHost {
         files: BTreeMap<DiskId, Vec<u8>>,
         next_disk: DiskId,
+        pub(crate) fail_writes_to: Option<DiskId>,
+        pub(crate) fail_sync: bool,
     }
 
     impl MemHost {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             MemHost {
                 files: BTreeMap::new(),
                 next_disk: 1,
+                fail_writes_to: None,
+                fail_sync: false,
             }
         }
-        fn data(&self, id: DiskId) -> &[u8] {
+        pub(crate) fn data(&self, id: DiskId) -> &[u8] {
             self.files.get(&id).map(|v| v.as_slice()).unwrap_or(&[])
         }
     }
@@ -538,6 +494,9 @@ mod tests {
             Ok(n)
         }
         fn disk_write(&mut self, id: DiskId, offset: u64, data: &[u8]) -> Result<()> {
+            if self.fail_writes_to == Some(id) {
+                return Err(E::Io);
+            }
             let f = self.files.get_mut(&id).ok_or(E::NotFound)?;
             let start = offset as usize;
             if start + data.len() > f.len() {
@@ -552,13 +511,39 @@ mod tests {
             Ok(())
         }
         fn disk_flush(&mut self, _id: DiskId) -> Result<()> {
-            Ok(())
+            if self.fail_sync {
+                Err(E::Io)
+            } else {
+                Ok(())
+            }
         }
         fn disk_close(&mut self, _id: DiskId) {}
     }
 
     fn file_of(host: &MemHost, id: DiskId) -> Vec<u8> {
         host.data(id).to_vec()
+    }
+
+    #[test]
+    fn overlapping_writes_survive_bounded_flush_failure() {
+        let mut host = MemHost::new();
+        let disk = host.disk_open("data").unwrap();
+        let mut cache = DiskCache::new(1 << 20);
+        cache.write(&mut host, disk, 0, b"0123456789").unwrap();
+        cache.flush(&mut host).unwrap();
+        cache.write(&mut host, disk, 2, b"ABC").unwrap();
+        cache.write(&mut host, disk, 7, b"XY").unwrap();
+        cache.write(&mut host, disk, 4, b"defg").unwrap();
+        let mut bytes = [0; 10];
+        assert_eq!(cache.read(&mut host, disk, 0, &mut bytes).unwrap(), 10);
+        assert_eq!(&bytes, b"01ABdefgY9");
+        host.fail_writes_to = Some(disk);
+        assert_eq!(cache.flush_bounded(&mut host, 2), Err(E::Io));
+        assert_eq!(cache.dirty_bytes(disk), 7);
+        host.fail_writes_to = None;
+        assert_eq!(cache.flush_bounded(&mut host, 2).unwrap(), 2);
+        cache.flush_disk(&mut host, disk).unwrap();
+        assert_eq!(host.data(disk), bytes);
     }
 
     #[test]

@@ -60,7 +60,8 @@ src/
   portmap.rs    NAT-PMP（RFC 6886）+ UPnP IGD
   state.rs      会话持久化编解码（二进制 + JSON）
   monitoring.rs swarm 可恢复性估计
-  links.rs      统一链接解析（magnet/ed2k/thunder/qqdl/flashget/ipfs/kad/http）
+  links.rs      下载链接解析和直链文件哈希
+  transfer.rs   本机 Kubo 和 curl 传输适配器
   magnet.rs     磁力 URI（BEP-9/53）
   bencode.rs    无依赖 bencode 编解码，带深度/大小限制
   crypto/       SHA-1/256/512、Ed25519、ChaCha20、MD4、base58/32/64、CSPRNG

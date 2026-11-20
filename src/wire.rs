@@ -25,7 +25,7 @@ pub mod reserved {
     /// Metadata exchange (BEP-9).
     pub const METADATA: (usize, u8) = (7, 0x08);
     /// BEP-52 v2 support.
-    pub const V2: (usize, u8) = (7, 0x80);
+    pub const V2: (usize, u8) = (7, 0x10);
 }
 
 /// A peer handshake.
@@ -135,6 +135,21 @@ pub mod msgid {
     pub const ALLOWED_FAST: u8 = 0x11;
 }
 
+/// BEP-52 hash range, shared by requests, replies and rejections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashRequest {
+    /// File pieces root from its info dictionary.
+    pub root: [u8; 32],
+    /// Height above the 16 KiB block layer.
+    pub base: u32,
+    /// First hash in that layer.
+    pub index: u32,
+    /// Number of consecutive base hashes.
+    pub length: u32,
+    /// Requested ancestor layers.
+    pub proof: u32,
+}
+
 /// A decoded peer-wire message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -205,6 +220,12 @@ pub enum Message {
     },
     /// 0x12 — allowed_fast.
     AllowedFast(u32),
+    /// BEP-52 hash request.
+    HashRequest(HashRequest),
+    /// BEP-52 range and Merkle proof.
+    Hashes(HashRequest, Vec<[u8; 32]>),
+    /// BEP-52 unavailable range.
+    HashReject(HashRequest),
 }
 
 impl Message {
@@ -213,6 +234,22 @@ impl Message {
         let mut body: Vec<u8> = Vec::new();
         match self {
             Message::KeepAlive => return vec![0, 0, 0, 0],
+            Self::HashRequest(r) | Self::HashReject(r) | Self::Hashes(r, _) => {
+                body.push(match self {
+                    Self::HashRequest(_) => 21,
+                    Self::Hashes(..) => 22,
+                    _ => 23,
+                });
+                body.extend_from_slice(&r.root);
+                for n in [r.base, r.index, r.length, r.proof] {
+                    body.extend_from_slice(&n.to_be_bytes());
+                }
+                if let Self::Hashes(_, hashes) = self {
+                    for hash in hashes {
+                        body.extend_from_slice(hash);
+                    }
+                }
+            }
             Message::Choke => body.push(msgid::CHOKE),
             Message::Unchoke => body.push(msgid::UNCHOKE),
             Message::Interested => body.push(msgid::INTERESTED),
@@ -290,6 +327,28 @@ impl Message {
     /// Decode one message body (after the length prefix) with an id.
     pub fn decode(id: u8, payload: &[u8]) -> Result<Message> {
         match id {
+            21..=23 => {
+                if payload.len() < 48 {
+                    return Err(Error::Protocol);
+                }
+                let r = HashRequest {
+                    root: payload[..32].try_into().unwrap(),
+                    base: be32(&payload[32..36]),
+                    index: be32(&payload[36..40]),
+                    length: be32(&payload[40..44]),
+                    proof: be32(&payload[44..48]),
+                };
+                match id {
+                    21 if payload.len() == 48 => Ok(Self::HashRequest(r)),
+                    23 if payload.len() == 48 => Ok(Self::HashReject(r)),
+                    22 if payload.len() <= 48 + (8192 + 32) * 32
+                        && (payload.len() - 48).is_multiple_of(32) =>
+                    {
+                        Ok(Self::Hashes(r, payload[48..].as_chunks::<32>().0.to_vec()))
+                    }
+                    _ => Err(Error::Protocol),
+                }
+            }
             msgid::CHOKE => Ok(Message::Choke),
             msgid::UNCHOKE => Ok(Message::Unchoke),
             msgid::INTERESTED => Ok(Message::Interested),

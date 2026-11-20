@@ -1,16 +1,12 @@
-//! Built-in public tracker list (qBittorrent/BitComet compatible fallback),
-//! used when a torrent declares no announce URLs and
-//! [`crate::session::SessionConfig::use_default_trackers`] is set.
+//! Additional public announce URLs for [`crate::session::SessionConfig::use_default_trackers`].
+//! Public tasks use the fallback list and also use the full list when they
+//! have no usable configured or metainfo tracker. Private tasks use their own trackers.
 //!
 //! Entries are plain single-line URLs. Duplicates across the list are
 //! harmless (deduplication happens at load time in `seed_trackers`).
 
-/// A small curated set of reliable public trackers merged into EVERY
-/// torrent (qBittorrent's "add trackers to new torrents" behaviour), so a
-/// torrent whose own announce URLs are dead or GFW-blocked still finds
-/// peers. Kept deliberately short: each HTTP entry can block the announce
-/// loop for up to its timeout, so only well-known, long-lived endpoints
-/// belong here. Deduplicated against the torrent's own list at load time.
+/// Additional announce URLs for public swarms with default trackers enabled.
+/// Entries are deduplicated against the configured and metainfo trackers.
 pub const FALLBACK_TRACKERS: &[&str] = &[
     "http://tracker.opentrackr.org:1337/announce",
     "udp://tracker.opentrackr.org:1337/announce",

@@ -12,7 +12,7 @@ pub trait Host {
     fn fill_random(&mut self, buf: &mut [u8]);      // CSPRNG
     fn log(&mut self, level: LogLevel, msg: &str);
 
-    // HTTP(S) GET → 把响应体追加到 `out`（tracker、web seed、IPFS 网关）
+    // HTTP(S) GET → 把响应体追加到 `out`（tracker 和 web seed）
     fn http_get(&mut self, url: &str, timeout_ms: u64, out: &mut Vec<u8>)
         -> Result<()>;
 

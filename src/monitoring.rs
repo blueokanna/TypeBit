@@ -44,9 +44,9 @@ impl DiscoverySource {
 /// Per-source effectiveness.
 #[derive(Debug, Clone, Copy, Default, NsonSerialize, NsonDeserialize)]
 pub struct SourceStats {
-    /// Peers discovered via this source.
+    /// First admissions within a session's bounded candidate history, credited to the admitting source.
     pub discovered: u32,
-    /// Successfully connected.
+    /// Accepted BitTorrent handshakes, including reconnections.
     pub connected: u32,
     /// Failed to connect / dropped.
     pub failed: u32,
@@ -65,6 +65,9 @@ pub struct FailureTotals {
     pub metadata_mismatch: u32,
     /// Unreachable / connection refused.
     pub unreachable: u32,
+    /// Handshake or peer-wire protocol rejected.
+    #[njson(default)]
+    pub protocol: u32,
 }
 
 /// Per-peer observation.
@@ -111,13 +114,26 @@ pub struct SwarmReport {
     pub dht: SourceStats,
     /// Stats for peers found via PEX.
     pub pex: SourceStats,
+    /// Stats for LAN discovery.
+    #[njson(default)]
+    pub lsd: SourceStats,
+    /// Absolute host timestamps of the first admitted candidate, accepted
+    /// handshake and verified downloaded piece in this monitoring window.
+    #[njson(default)]
+    pub first_candidate_ms: Option<u64>,
+    /// First accepted swarm handshake.
+    #[njson(default)]
+    pub first_handshake_ms: Option<u64>,
+    /// First downloaded piece to pass verification.
+    #[njson(default)]
+    pub first_verified_ms: Option<u64>,
     /// Stats for manually added peers.
     pub manual: SourceStats,
     /// Stats for web-seed sources.
     pub webseed: SourceStats,
     /// Failure totals.
     pub failures: FailureTotals,
-    /// Per-peer detail.
+    /// Live peers and recent connection history. Source counters cover the whole window.
     pub peers: Vec<PeerInfo>,
     /// A(t,B): recoverability within budget, permyriad (0..=10000).
     pub recovery_permyriad: u32,
@@ -180,11 +196,12 @@ pub struct SwarmMonitor {
     last_tick: u64,
     seeders: u32,
     leechers: u32,
-    sources: [SourceStats; 5],
+    sources: [SourceStats; 6],
+    first_candidate_ms: Option<u64>,
+    first_handshake_ms: Option<u64>,
+    first_verified_ms: Option<u64>,
     failures: FailureTotals,
     peers: BTreeMap<NetAddr, PeerEntry>,
-    /// piece → number of distinct peers offering it.
-    piece_cover: BTreeMap<u32, u32>,
     budget_bytes: u64,
 }
 
@@ -199,10 +216,12 @@ impl SwarmMonitor {
             last_tick: now_ms,
             seeders: 0,
             leechers: 0,
-            sources: [SourceStats::default(); 5],
+            sources: [SourceStats::default(); 6],
+            first_candidate_ms: None,
+            first_handshake_ms: None,
+            first_verified_ms: None,
             failures: FailureTotals::default(),
             peers: BTreeMap::new(),
-            piece_cover: BTreeMap::new(),
             budget_bytes,
         }
     }
@@ -223,6 +242,20 @@ impl SwarmMonitor {
         self.sources[Self::src_idx(source)].discovered += 1;
     }
 
+    pub(crate) fn record_candidate(&mut self, source: DiscoverySource, now: u64) {
+        self.record_discovery(source);
+        self.first_candidate_ms.get_or_insert(now);
+    }
+
+    pub(crate) fn record_verified(&mut self, now: u64) {
+        self.first_verified_ms.get_or_insert(now);
+    }
+
+    pub(crate) fn set_content_size(&mut self, size: u64) {
+        self.total_size = size;
+        self.budget_bytes = size.max(1);
+    }
+
     /// A peer connected.
     pub fn record_connect(
         &mut self,
@@ -232,6 +265,18 @@ impl SwarmMonitor {
         is_seed: bool,
     ) {
         self.sources[Self::src_idx(source)].connected += 1;
+        self.first_handshake_ms.get_or_insert(now_ms);
+        if self.peers.len() >= 1024 && !self.peers.contains_key(&addr) {
+            let oldest = self
+                .peers
+                .iter()
+                .filter(|(_, p)| !p.connected)
+                .min_by_key(|(_, p)| p.last_seen)
+                .map(|(addr, _)| *addr);
+            if let Some(oldest) = oldest {
+                self.peers.remove(&oldest);
+            }
+        }
         let e = self.peers.entry(addr).or_insert(PeerEntry {
             source,
             first_seen: now_ms,
@@ -245,6 +290,7 @@ impl SwarmMonitor {
         e.connected = true;
         e.last_seen = now_ms;
         e.source = source;
+        e.seed = is_seed;
         if is_seed {
             self.seeders += 1;
         } else {
@@ -255,6 +301,9 @@ impl SwarmMonitor {
     /// A peer disconnected with a failure category.
     pub fn record_disconnect(&mut self, addr: NetAddr, category: FailureCategory) {
         if let Some(e) = self.peers.get_mut(&addr) {
+            if !e.connected {
+                return;
+            }
             e.connected = false;
             if e.seed {
                 self.seeders = self.seeders.saturating_sub(1);
@@ -262,8 +311,18 @@ impl SwarmMonitor {
                 self.leechers = self.leechers.saturating_sub(1);
             }
         }
-        self.sources[Self::src_idx(DiscoverySource::Manual)].failed += 0; // keep source intact
         let src = self.peers.get(&addr).map(|e| e.source);
+        self.record_failure(src, category);
+    }
+
+    pub(crate) fn record_failure(
+        &mut self,
+        src: Option<DiscoverySource>,
+        category: FailureCategory,
+    ) {
+        if matches!(category, FailureCategory::Closed) {
+            return;
+        }
         if let Some(s) = src {
             self.sources[Self::src_idx(s)].failed += 1;
         }
@@ -273,6 +332,25 @@ impl SwarmMonitor {
             FailureCategory::HashFailure => self.failures.hash_failure += 1,
             FailureCategory::MetadataMismatch => self.failures.metadata_mismatch += 1,
             FailureCategory::Unreachable => self.failures.unreachable += 1,
+            FailureCategory::Protocol => self.failures.protocol += 1,
+            FailureCategory::Closed => {}
+        }
+    }
+
+    pub(crate) fn set_seed(&mut self, addr: NetAddr, seed: bool) {
+        let Some(e) = self.peers.get_mut(&addr) else {
+            return;
+        };
+        if !e.connected || e.seed == seed {
+            return;
+        }
+        e.seed = seed;
+        if seed {
+            self.seeders += 1;
+            self.leechers = self.leechers.saturating_sub(1);
+        } else {
+            self.leechers += 1;
+            self.seeders = self.seeders.saturating_sub(1);
         }
     }
 
@@ -282,11 +360,17 @@ impl SwarmMonitor {
     }
 
     /// A peer offered piece `piece`.
-    pub fn record_piece_cover(&mut self, addr: NetAddr, piece: u32) {
+    pub fn record_piece_cover(&mut self, addr: NetAddr, _piece: u32) {
         if let Some(e) = self.peers.get_mut(&addr) {
             e.pieces_seen += 1;
         }
-        *self.piece_cover.entry(piece).or_insert(0) += 1;
+    }
+
+    /// Number of pieces in the peer's current availability advertisement.
+    pub(crate) fn set_pieces_seen(&mut self, addr: NetAddr, count: u32) {
+        if let Some(e) = self.peers.get_mut(&addr) {
+            e.pieces_seen = count;
+        }
     }
 
     /// Update per-peer rates.
@@ -348,7 +432,7 @@ impl SwarmMonitor {
             .values()
             .filter(|p| p.connected)
             .map(|p| p.down_rate)
-            .sum()
+            .fold(0, u32::saturating_add)
     }
 
     /// Estimated cost (bytes) to rebuild the remaining content.
@@ -384,8 +468,12 @@ impl SwarmMonitor {
             tracker: self.sources[0],
             dht: self.sources[1],
             pex: self.sources[2],
-            manual: self.sources[3],
-            webseed: self.sources[4],
+            lsd: self.sources[3],
+            manual: self.sources[4],
+            webseed: self.sources[5],
+            first_candidate_ms: self.first_candidate_ms,
+            first_handshake_ms: self.first_handshake_ms,
+            first_verified_ms: self.first_verified_ms,
             failures: self.failures,
             peers,
             recovery_permyriad: rp,
@@ -404,6 +492,10 @@ impl SwarmMonitor {
 /// Failure category enum (not serialized into the report directly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureCategory {
+    /// Orderly shutdown or local policy decision.
+    Closed,
+    /// Invalid handshake or peer-wire message.
+    Protocol,
     /// Timed out.
     Timeout,
     /// Choked us.
@@ -461,5 +553,30 @@ mod tests {
         assert_eq!(decoded.total_size, 5000);
         assert_eq!(decoded.leechers, 1);
         assert_eq!(decoded.peers.len(), 1);
+    }
+
+    #[test]
+    fn day_of_peer_churn_keeps_live_peer_and_cumulative_source_totals() {
+        let mut m = SwarmMonitor::new("ab".into(), 1, 0, 1);
+        let seed = NetAddr::v4(192, 0, 2, 1, 6881);
+        m.record_connect(seed, DiscoverySource::Tracker, 0, true);
+        for i in 1..=8640u16 {
+            let peer = NetAddr::v4(198, 51, 100, 1, i);
+            let now = u64::from(i) * 10_000;
+            m.record_connect(peer, DiscoverySource::Pex, now, false);
+            m.record_disconnect(peer, FailureCategory::Closed);
+        }
+        let report = m.report(86_400_000);
+        assert_eq!(report.peers.len(), 1024);
+        assert_eq!(
+            (
+                report.seeders,
+                report.leechers,
+                report.pex.connected,
+                report.pex.failed
+            ),
+            (1, 0, 8640, 0)
+        );
+        assert!(m.peers[&seed].connected);
     }
 }

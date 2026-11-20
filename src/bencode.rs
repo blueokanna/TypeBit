@@ -380,13 +380,15 @@ impl<'a> Parser<'a> {
                 _ => return Err(Error::Bencode),
             };
             let val = self.value(depth + 1)?;
-            out.insert(key, val);
+            if out.insert(key, val).is_some() {
+                return Err(Error::Bencode);
+            }
         }
     }
 }
 
 fn parse_bencoded_int(s: &str) -> Result<i64> {
-    if s.is_empty() {
+    if s.is_empty() || s.starts_with('+') {
         return Err(Error::Bencode);
     }
     // reject leading zeros / "-0"

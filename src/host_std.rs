@@ -2,18 +2,24 @@
 //!
 //! Complete runnable host: HTTP via `courierust` (tracker, web seeds),
 //! non-blocking TCP peers, a UDP socket (DHT + UDP trackers), file-backed
-//! disk I/O. All sockets non-blocking so the engine thread never stalls;
-//! `Err(WouldBlock)` maps to `io::ErrorKind::WouldBlock` (plus the
-//! transient Windows UDP `ConnectionReset` quirk).
+//! disk I/O. Peer sockets are non-blocking. Direct HTTP tracker announces run
+//! on bounded background threads, as do engine DNS lookups. Disk calls and
+//! the synchronous HTTP and DNS hooks run on their caller's thread.
+//! `courierust` applies the HTTP timeout to transport
+//! progress on each attempt. DNS, redirects and successive reads can extend
+//! the elapsed time for a request.
 
 use crate::platform::{ConnId, DiskId};
 use crate::{Error, Host, LogLevel, NetAddr};
+use courierust::courierust_client::{Client, ClientConfig, TlsSettings};
+use courierust::courierust_http::Method;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{
     Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpStream, ToSocketAddrs, UdpSocket,
 };
+use std::time::Duration;
 
 /// Hard cap on a full HTTP response body collected by [`Host::http_get`]
 /// (tracker announces, tracker lists, UPnP device descriptions). A tracker
@@ -22,6 +28,44 @@ use std::net::{
 /// memory (CWE-770). Real tracker responses with hundreds of peers are
 /// a few KB; even the community tracker list is well under 1 MiB.
 const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
+
+type TrackerJob = std::thread::JoinHandle<crate::Result<Vec<u8>>>;
+
+fn resolve_addresses(host: &str, port: u16) -> Vec<NetAddr> {
+    let mut addresses: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .into_iter()
+        .flatten()
+        .map(from_socket_addr)
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+fn get_http_body(client: &Client, url: &str, timeout_ms: u64) -> crate::Result<Vec<u8>> {
+    let resp = client
+        .request(url, Method::GET)
+        .timeout(Duration::from_millis(timeout_ms))
+        .send()
+        .map_err(http_error)?;
+    if resp.status.as_u16() != 200 {
+        return Err(Error::Tracker);
+    }
+    resp.body
+        .collect_limited(MAX_HTTP_BODY)
+        .map(|body| body.to_vec())
+        .map_err(|_| Error::Io)
+}
+
+fn http_error(err: courierust::courierust_error::Error) -> Error {
+    use courierust::courierust_error::ErrorKind;
+    match err.kind {
+        ErrorKind::Timeout => Error::Timeout,
+        ErrorKind::Overflow => Error::TooLarge,
+        _ => Error::Io,
+    }
+}
 
 /// Map an engine endpoint onto a std socket address.
 fn to_socket_addr(a: &NetAddr) -> SocketAddr {
@@ -68,9 +112,14 @@ fn from_socket_addr(sa: SocketAddr) -> NetAddr {
 
 /// A complete std host: courierust HTTP + native non-blocking TCP/UDP + files.
 pub struct StdHost {
-    http: courierust::courierust_client::Client,
+    http: Client,
+    tracker_jobs: HashMap<u64, TrackerJob>,
+    dns_jobs: HashMap<(String, u16), std::thread::JoinHandle<Vec<NetAddr>>>,
+    dns_cache: HashMap<(String, u16), (std::time::Instant, Vec<NetAddr>)>,
+    next_job: u64,
     /// Open peer connections (conn id → stream).
     tcp: HashMap<ConnId, TcpStream>,
+    listener: Option<std::net::TcpListener>,
     /// Next TCP conn id (1-based so 0 stays a "no handle" sentinel).
     next_tcp: ConnId,
     /// UDP socket for DHT / UDP trackers / LSD. Preferentially a dual-stack
@@ -99,9 +148,22 @@ pub struct StdHost {
 impl StdHost {
     /// Create a host with a default `courierust` client.
     pub fn new() -> Self {
+        let tls = TlsSettings::with_system_roots().ok().map(|mut settings| {
+            settings.alpn = vec![b"http/1.1".to_vec()];
+            settings
+        });
         StdHost {
-            http: courierust::courierust_client::Client::new(),
+            tracker_jobs: HashMap::new(),
+            dns_jobs: HashMap::new(),
+            dns_cache: HashMap::new(),
+            next_job: 1,
+            http: Client::with_config(ClientConfig {
+                tls,
+                max_body: MAX_HTTP_BODY,
+                ..ClientConfig::default()
+            }),
             tcp: HashMap::new(),
+            listener: None,
             next_tcp: 1,
             udp: None,
             udp_dual_stack: false,
@@ -110,6 +172,15 @@ impl StdHost {
             disk: HashMap::new(),
             next_disk: 1,
         }
+    }
+
+    /// Listen for inbound peers. Pass the returned port to `EngineConfig::listen_port`.
+    pub fn listen_tcp(&mut self, addr: SocketAddr) -> std::io::Result<SocketAddr> {
+        let listener = std::net::TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        let bound = listener.local_addr()?;
+        self.listener = Some(listener);
+        Ok(bound)
     }
 
     /// Open a dual-stack (IPv4+IPv6) non-blocking UDP socket bound to the
@@ -188,19 +259,10 @@ impl Host for StdHost {
     }
 
     fn fill_random(&mut self, buf: &mut [u8]) {
-        #[cfg(unix)]
-        {
-            use std::io::Read;
-            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-                if f.read_exact(buf).is_ok() {
-                    return;
-                }
-            }
-        }
-        let t = self.now_ms();
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (t >> (i % 64)) as u8 ^ (i as u8).wrapping_mul(31);
-        }
+        assert!(
+            courierust::courierust_tls::crypto::rng::fill_random(buf),
+            "operating system entropy unavailable"
+        );
     }
 
     fn log(&mut self, _level: LogLevel, _msg: &str) {}
@@ -208,21 +270,34 @@ impl Host for StdHost {
     fn http_get(
         &mut self,
         url: &str,
-        _timeout_ms: u64,
+        timeout_ms: u64,
         out: &mut alloc::vec::Vec<u8>,
     ) -> crate::Result<()> {
-        let resp = self.http.get(url).map_err(|_| crate::Error::Io)?;
-        if resp.status.as_u16() != 200 {
-            return Err(crate::Error::Tracker);
-        }
-        // `collect_limited` enforces the cap before each allocation/copy,
-        // so a hostile tracker cannot make us materialize a huge body.
-        let body = resp
-            .body
-            .collect_limited(MAX_HTTP_BODY)
-            .map_err(|_| crate::Error::Io)?;
-        out.extend_from_slice(&body);
+        out.extend(get_http_body(&self.http, url, timeout_ms)?);
         Ok(())
+    }
+
+    fn submit_tracker_get(&mut self, url: &str, timeout_ms: u64) -> crate::Result<u64> {
+        if self.tracker_jobs.len() >= 8 {
+            return Err(Error::WouldBlock);
+        }
+        let client = self.http.clone();
+        let url = url.to_owned();
+        let job = std::thread::Builder::new()
+            .name("typebit-tracker".into())
+            .spawn(move || get_http_body(&client, &url, timeout_ms))
+            .map_err(|_| Error::Io)?;
+        let id = self.next_job;
+        self.next_job = id.wrapping_add(1).max(1);
+        self.tracker_jobs.insert(id, job);
+        Ok(id)
+    }
+
+    fn http_take_done(&mut self) -> Vec<(u64, crate::Result<Vec<u8>>)> {
+        self.tracker_jobs
+            .extract_if(|_, job| job.is_finished())
+            .map(|(id, job)| (id, job.join().unwrap_or(Err(Error::Io))))
+            .collect()
     }
 
     fn http_get_range(
@@ -230,34 +305,66 @@ impl Host for StdHost {
         url: &str,
         range_start: u64,
         range_end: u64,
-        _timeout_ms: u64,
+        timeout_ms: u64,
         out: &mut alloc::vec::Vec<u8>,
     ) -> crate::Result<()> {
-        use courierust::courierust_body::Body;
-        use courierust::courierust_http::header::{HeaderName, HeaderValue};
-        use courierust::courierust_http::method::Method;
-        use courierust::courierust_http::request::Request;
-        let mut req = Request::<Body>::new(Method::GET, "/");
-        let value = format!("bytes={}-{}", range_start, range_end);
-        req.headers.insert(
-            HeaderName::from_lowercase("range"),
-            HeaderValue::from_bytes(value.as_bytes()).map_err(|_| crate::Error::InvalidInput)?,
-        );
-        let resp = self.http.execute(url, req).map_err(|_| crate::Error::Io)?;
-        let status = resp.status.as_u16();
-        if status != 200 && status != 206 {
-            return Err(crate::Error::Tracker);
+        let window = range_end
+            .checked_sub(range_start)
+            .and_then(|len| len.checked_add(1))
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or(Error::Range)?;
+        // Engine requests are one block and share the connection pool. Larger
+        // caller-specified ranges can exceed the tracker client's body limit.
+        let large_range_client;
+        let client = if window > self.http.config().max_body {
+            if window > ClientConfig::default().max_body {
+                return Err(Error::TooLarge);
+            }
+            large_range_client = Client::with_config(ClientConfig {
+                max_body: window,
+                ..self.http.config().clone()
+            });
+            &large_range_client
+        } else {
+            &self.http
+        };
+        let resp = client
+            .request(url, Method::GET)
+            .header("range", format!("bytes={range_start}-{range_end}"))
+            .header("accept-encoding", "identity")
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .map_err(http_error)?;
+        match resp.status.as_u16() {
+            206 => {
+                let (span, total) = resp
+                    .headers
+                    .get("content-range")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.split_once('/'))
+                    .ok_or(Error::Protocol)?;
+                let (unit, offsets) = span.split_once(' ').ok_or(Error::Protocol)?;
+                let (first, last) = offsets.split_once('-').ok_or(Error::Protocol)?;
+                if !unit.eq_ignore_ascii_case("bytes")
+                    || first.parse::<u64>() != Ok(range_start)
+                    || last.parse::<u64>() != Ok(range_end)
+                    || (total != "*" && !total.parse::<u64>().is_ok_and(|n| n > range_end))
+                {
+                    return Err(Error::Protocol);
+                }
+            }
+            200 if range_start == 0 => {}
+            200 => return Err(Error::Protocol),
+            _ => return Err(Error::Tracker),
         }
-        // A web seed MUST honor the range (BEP-19): bound the body to the
-        // requested window so a hostile seed cannot stream unbounded data.
-        let window = range_end.saturating_sub(range_start) + 1;
+        // The response must contain precisely the requested bytes.
         let body = resp
             .body
-            .collect_limited(window as usize)
+            .collect_limited(window)
             .map_err(|_| crate::Error::Io)?;
         // Refuse anything that is not exactly the window (a mismatched
         // body would corrupt the piece).
-        if body.len() as u64 != window {
+        if body.len() != window {
             return Err(crate::Error::Protocol);
         }
         out.extend_from_slice(&body);
@@ -288,27 +395,44 @@ impl Host for StdHost {
     }
 
     fn resolve_host_all(&self, host: &str, port: u16) -> alloc::vec::Vec<NetAddr> {
-        let mut out = alloc::vec::Vec::new();
-        if let Ok(addrs) = (host, port).to_socket_addrs() {
-            let mut seen = alloc::collections::BTreeSet::new();
-            for a in addrs {
-                let na = from_socket_addr(a);
-                // dedupe (getaddrinfo may repeat the same address) — use a
-                // uniform 16-byte key so IPv4 and IPv6 compare cleanly.
-                let key: (u8, [u8; 16], u16) = match na {
-                    NetAddr::V4(ip, p) => {
-                        let mut b = [0u8; 16];
-                        b[..4].copy_from_slice(&ip);
-                        (0, b, p)
-                    }
-                    NetAddr::V6(ip, p) => (1, ip, p),
-                };
-                if seen.insert(key) {
-                    out.push(na);
+        resolve_addresses(host, port)
+    }
+
+    fn poll_resolve(&mut self, host: &str, port: u16) -> crate::Result<Vec<NetAddr>> {
+        let now = std::time::Instant::now();
+        for (key, job) in self.dns_jobs.extract_if(|_, job| job.is_finished()) {
+            let records = job.join().unwrap_or_default();
+            let ttl = if records.is_empty() { 30 } else { 300 };
+            if self.dns_cache.len() >= 128 {
+                let oldest = self
+                    .dns_cache
+                    .iter()
+                    .min_by_key(|(_, (expires, _))| expires)
+                    .map(|(k, _)| k.clone());
+                if let Some(oldest) = oldest {
+                    self.dns_cache.remove(&oldest);
                 }
             }
+            self.dns_cache
+                .insert(key, (now + Duration::from_secs(ttl), records));
         }
-        out
+        let key = (host.to_owned(), port);
+        if let Some((_, records)) = self
+            .dns_cache
+            .get(&key)
+            .filter(|(expires, _)| *expires > now)
+        {
+            return Ok(records.clone());
+        }
+        if self.dns_jobs.len() < 8 && !self.dns_jobs.contains_key(&key) {
+            let name = host.to_owned();
+            let job = std::thread::Builder::new()
+                .name("typebit-dns".into())
+                .spawn(move || resolve_addresses(&name, port))
+                .map_err(|_| Error::Io)?;
+            self.dns_jobs.insert(key, job);
+        }
+        Err(Error::WouldBlock)
     }
 
     fn tcp_connect(&mut self, addr: &NetAddr) -> crate::Result<ConnId> {
@@ -324,10 +448,25 @@ impl Host for StdHost {
         socket.set_nonblocking(true).map_err(|_| Error::Io)?;
         let _ = socket.connect(&sa.into());
         let stream: TcpStream = socket.into();
+        let _ = stream.set_nodelay(true);
         let id = self.next_tcp;
         self.next_tcp = self.next_tcp.wrapping_add(1);
         self.tcp.insert(id, stream);
         Ok(id)
+    }
+
+    fn tcp_accept(&mut self) -> crate::Result<(ConnId, NetAddr)> {
+        let listener = self.listener.as_ref().ok_or(Error::WouldBlock)?;
+        let (stream, addr) = listener.accept().map_err(|err| match err.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted => Error::WouldBlock,
+            _ => Error::Io,
+        })?;
+        stream.set_nonblocking(true).map_err(|_| Error::Io)?;
+        let _ = stream.set_nodelay(true);
+        let id = self.next_tcp;
+        self.next_tcp = self.next_tcp.wrapping_add(1);
+        self.tcp.insert(id, stream);
+        Ok((id, from_socket_addr(addr)))
     }
 
     fn tcp_connect_done(&mut self, id: ConnId) -> crate::Result<()> {
@@ -335,9 +474,16 @@ impl Host for StdHost {
         if let Some(_e) = stream.take_error().map_err(|_| Error::Io)? {
             return Err(Error::Io);
         }
-        match stream.write(&[]) {
+        match stream.peer_addr() {
             Ok(_) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(Error::WouldBlock),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotConnected
+                ) =>
+            {
+                Err(Error::WouldBlock)
+            }
             Err(_) => Err(Error::Io),
         }
     }
@@ -510,6 +656,9 @@ impl Host for StdHost {
     }
 
     fn disk_open(&mut self, path: &str) -> crate::Result<DiskId> {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(parent).map_err(|_| Error::Io)?;
+        }
         let f = OpenOptions::new()
             .create(true)
             .read(true)
@@ -527,6 +676,20 @@ impl Host for StdHost {
         let f = self.disk.get_mut(&id).ok_or(Error::NotFound)?;
         f.seek(SeekFrom::Start(offset)).map_err(|_| Error::Io)?;
         f.read(buf).map_err(|_| Error::Io)
+    }
+
+    fn disk_open_read(&mut self, path: &str) -> crate::Result<DiskId> {
+        let file = File::open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::NotFound
+            } else {
+                Error::Io
+            }
+        })?;
+        let id = self.next_disk;
+        self.next_disk = self.next_disk.wrapping_add(1);
+        self.disk.insert(id, file);
+        Ok(id)
     }
 
     fn disk_write(&mut self, id: DiskId, offset: u64, data: &[u8]) -> crate::Result<()> {
@@ -556,8 +719,113 @@ impl Host for StdHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, UdpSocket};
     use std::time::Duration;
+
+    #[test]
+    fn tracker_workers_resume_after_capacity_is_released() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        let mut host = StdHost::new();
+        let jobs: Vec<_> = (0..8)
+            .map(|_| host.submit_tracker_get(&url, 5000).unwrap())
+            .collect();
+        assert_eq!(host.submit_tracker_get(&url, 5000), Err(Error::WouldBlock));
+        drop(listener);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut done = Vec::new();
+        while done.len() < jobs.len() {
+            assert!(std::time::Instant::now() < deadline);
+            done.extend(host.http_take_done().into_iter().map(|(id, _)| id));
+            std::thread::yield_now();
+        }
+        done.sort_unstable();
+        assert_eq!(jobs, done);
+        assert!(host.submit_tracker_get(&url, 100).is_ok());
+    }
+
+    #[test]
+    fn web_seed_validates_response_range_and_returns_only_complete_windows() {
+        let mut host = StdHost::new();
+        let cases = [
+            (
+                2,
+                "206 Partial Content",
+                "Content-Range: bytes 2-4/8\r\n",
+                "cde",
+                true,
+            ),
+            (
+                2,
+                "206 Partial Content",
+                "Content-Range: bytes 1-3/8\r\n",
+                "bcd",
+                false,
+            ),
+            (
+                2,
+                "206 Partial Content",
+                "Content-Range: bytes 2-4/8\r\n",
+                "cd",
+                false,
+            ),
+            (2, "206 Partial Content", "", "cde", false),
+            (2, "200 OK", "", "abc", false),
+            (0, "200 OK", "", "abc", true),
+        ];
+        for (start, status, content_range, body, valid) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/payload", listener.local_addr().unwrap());
+            let end = start + 2;
+            let server = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let requested = format!("bytes={start}-{end}");
+                let mut sent_range = false;
+                for line in BufReader::new(&conn).lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    sent_range |= line.split_once(':').is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("range") && value.trim() == requested
+                    });
+                }
+                assert!(sent_range);
+                write!(conn, "HTTP/1.1 {status}\r\n{content_range}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let mut out = b"prefix".to_vec();
+            let result = host.http_get_range(&url, start, end, 2000, &mut out);
+            server.join().unwrap();
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(
+                out,
+                if valid {
+                    [b"prefix", body.as_bytes()].concat()
+                } else {
+                    b"prefix".to_vec()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn http_get_returns_timeout_when_response_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx");
+        });
+        let mut out = Vec::new();
+        let result = StdHost::new().http_get(&url, 100, &mut out);
+        drop(release);
+        server.join().unwrap();
+        assert_eq!(result, Err(Error::Timeout));
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn tcp_connect_send_recv_roundtrip() {
@@ -635,7 +903,9 @@ mod tests {
             .expect("tcp_connect must start even when the peer refuses");
         // The probe must eventually report the refusal.
         let mut failed = false;
-        for _ in 0..100 {
+        // Windows may retransmit SYN for more than one second on loopback.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
             match host.tcp_connect_done(id) {
                 Ok(()) => {
                     // Defensive: on loopback a refusal surfaces fast; if a

@@ -61,7 +61,8 @@ src/
   portmap.rs    NAT-PMP (RFC 6886) + UPnP IGD
   state.rs      session persistence codecs (binary + JSON)
   monitoring.rs swarm recoverability estimation
-  links.rs      unified link parser (magnet/ed2k/thunder/qqdl/flashget/ipfs/kad/http)
+  links.rs      transfer URI parsing and whole-file digests
+  transfer.rs   std adapters for Kubo and curl
   magnet.rs     magnet URI (BEP-9/53)
   bencode.rs    dependency-free bencode codec with depth/size limits
   crypto/       SHA-1/256/512, Ed25519, ChaCha20, MD4, base58/32/64, CSPRNG

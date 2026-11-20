@@ -1,11 +1,10 @@
 //! `no_std + alloc` download-engine core: **BitTorrent v1/v2** (peer wire,
 //! DHT, PEX, LSD, uTP, web seeds, UDP/HTTP trackers, magnet, SOCKS5) — plus
 //! provable download receipts, a utility scheduler and a disk cache.
-//! [`links::parse_link`] also *parses* eD2k / Thunder / QQDL / FlashGet /
-//! IPFS / Kad / Baidu / Xunlei-Netdisk links into typed [`links::DownloadLink`]
-//! values (parsing only — no fetch adapters for those protocols yet, see the
-//! README protocol matrix). Transport is injected via [`platform::Host`];
-//! crypto is in-tree under [`crypto`].
+//! [`links::parse_link`] accepts magnets, IPFS/IPNS paths and direct HTTP(S)/FTP
+//! sources, including Thunder, QQDL and FlashGet wrappers. `std` hosts can
+//! stream direct files with curl and use a local Kubo node for UnixFS and DHT
+//! provider routing. BitTorrent transport is injected via [`platform::Host`].
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(all(not(feature = "ffi"), not(feature = "simd")), deny(unsafe_code))]
@@ -34,6 +33,7 @@ pub mod peer_id;
 pub mod pex;
 pub mod picker;
 pub mod piece;
+mod piece_layers;
 pub mod platform;
 pub mod portmap;
 pub mod ratelimit;
@@ -45,6 +45,8 @@ pub mod state;
 pub mod swarm;
 pub mod tracker;
 pub mod trackerlist;
+#[cfg(feature = "std")]
+pub mod transfer;
 pub mod utp;
 pub mod verify;
 pub mod wire;

@@ -266,6 +266,12 @@ pub trait Host {
         0
     }
 
+    /// Submit a tracker request. A bounded host can return `WouldBlock` to
+    /// defer the announce until capacity is available. Zero selects sync I/O.
+    fn submit_tracker_get(&mut self, url: &str, timeout_ms: u64) -> Result<u64> {
+        Ok(self.http_get_async(url, timeout_ms))
+    }
+
     /// Enqueue an async HTTP GET with a `Range: bytes=start-end` header
     /// (web seeds, BEP-19); same contract as [`Self::http_get_async`].
     fn http_get_range_async(
@@ -322,6 +328,12 @@ pub trait Host {
 
     // ---------- async DNS (non-blocking DHT bootstrap) ----------
 
+    /// Resolve endpoints, returning `WouldBlock` while DNS is pending or the
+    /// host resolver is at capacity. Synchronous hosts keep their existing resolver.
+    fn poll_resolve(&mut self, host: &str, port: u16) -> Result<alloc::vec::Vec<NetAddr>> {
+        Ok(self.resolve_host_all(host, port))
+    }
+
     /// Enqueue an asynchronous hostname resolution; returns `true` when the
     /// host accepts it (the result arrives via [`Self::take_resolved_hosts`]).
     /// The default is `false`, so callers fall back to the blocking
@@ -337,6 +349,11 @@ pub trait Host {
     }
 
     // ---------- TCP peers ----------
+
+    /// Accept one registered connection from a host-managed listener, when available.
+    fn tcp_accept(&mut self) -> Result<(ConnId, NetAddr)> {
+        Err(Error::WouldBlock)
+    }
 
     /// Begin a non-blocking connect to `addr`. Returns a handle immediately.
     fn tcp_connect(&mut self, addr: &NetAddr) -> Result<ConnId>;
@@ -429,6 +446,11 @@ pub trait Host {
 
     /// Open (create if missing) a file by path. Returns a handle.
     fn disk_open(&mut self, path: &str) -> Result<DiskId>;
+
+    /// Open an existing file for read-only verification. A missing file returns `NotFound`.
+    fn disk_open_read(&mut self, _path: &str) -> Result<DiskId> {
+        Err(Error::NotSupported)
+    }
 
     /// Read up to `buf.len()` bytes at `offset`.
     fn disk_read(&mut self, id: DiskId, offset: u64, buf: &mut [u8]) -> Result<usize>;

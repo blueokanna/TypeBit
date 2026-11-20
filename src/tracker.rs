@@ -181,10 +181,10 @@ pub fn parse_tracker_response(bytes: &[u8]) -> Result<TrackerResponse> {
         out.failure = Some(String::from(f));
         return Ok(out);
     }
-    out.interval = di(d, b"interval").unwrap_or(1800) as u64;
-    out.min_interval = di(d, b"min interval").map(|i| i as u64);
-    out.complete = di(d, b"complete").map(|i| i as u32);
-    out.incomplete = di(d, b"incomplete").map(|i| i as u32);
+    out.interval = u64::try_from(di(d, b"interval").unwrap_or(1800)).map_err(|_| Error::Tracker)?;
+    out.min_interval = di(d, b"min interval").and_then(|i| u64::try_from(i).ok());
+    out.complete = di(d, b"complete").and_then(|i| u32::try_from(i).ok());
+    out.incomplete = di(d, b"incomplete").and_then(|i| u32::try_from(i).ok());
     out.tracker_id = d
         .get(&b"tracker id"[..])
         .and_then(|x| x.as_bytes())
@@ -204,9 +204,11 @@ pub fn parse_tracker_response(bytes: &[u8]) -> Result<TrackerResponse> {
             for p in l {
                 if let Some(pd) = p.as_dict() {
                     let ip = pd.get(&b"ip"[..]).and_then(|x| x.as_str());
-                    let port = di(pd, b"port");
+                    let port = di(pd, b"port")
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|p| *p != 0);
                     if let (Some(ip), Some(port)) = (ip, port) {
-                        if let Some(a) = parse_ip_port(ip, port as u16) {
+                        if let Some(a) = parse_ip_port(ip, port) {
                             out.peers.push(a);
                         }
                     }
@@ -229,72 +231,17 @@ pub fn parse_tracker_response(bytes: &[u8]) -> Result<TrackerResponse> {
 }
 
 fn parse_ip_port(ip: &str, port: u16) -> Option<NetAddr> {
-    // IPv6?
-    if let Some(rest) = ip.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            let h = &rest[..end];
-            let mut bytes = [0u8; 16];
-            if parse_ipv6(h, &mut bytes) {
-                return Some(NetAddr::V6(bytes, port));
-            }
-            return None;
-        }
+    if let Some(host) = ip.strip_prefix('[') {
+        let parsed = host
+            .strip_suffix(']')?
+            .parse::<core::net::Ipv6Addr>()
+            .ok()?;
+        return Some(NetAddr::V6(parsed.octets(), port));
     }
-    if ip.contains(':') && !ip.starts_with('[') {
-        // bare IPv6 without brackets
-        let mut bytes = [0u8; 16];
-        if parse_ipv6(ip, &mut bytes) {
-            return Some(NetAddr::V6(bytes, port));
-        }
-        return None;
-    }
-    let parts: Vec<&str> = ip.split('.').collect();
-    if parts.len() != 4 {
-        return None;
-    }
-    let mut o = [0u8; 4];
-    for (i, p) in parts.iter().enumerate() {
-        o[i] = p.parse().ok()?;
-    }
-    Some(NetAddr::V4(o, port))
-}
-
-fn parse_ipv6(s: &str, out: &mut [u8; 16]) -> bool {
-    let mut groups: Vec<u16> = Vec::new();
-    if let Some((l, r)) = s.split_once("::") {
-        let left: Vec<&str> = l.split(':').filter(|x| !x.is_empty()).collect();
-        let right: Vec<&str> = r.split(':').filter(|x| !x.is_empty()).collect();
-        for g in &left {
-            match u16::from_str_radix(g, 16) {
-                Ok(v) => groups.push(v),
-                Err(_) => return false,
-            }
-        }
-        while groups.len() < 8 - right.len() {
-            groups.push(0);
-        }
-        for g in &right {
-            match u16::from_str_radix(g, 16) {
-                Ok(v) => groups.push(v),
-                Err(_) => return false,
-            }
-        }
-    } else {
-        for g in s.split(':') {
-            match u16::from_str_radix(g, 16) {
-                Ok(v) => groups.push(v),
-                Err(_) => return false,
-            }
-        }
-    }
-    if groups.len() != 8 {
-        return false;
-    }
-    for (i, g) in groups.iter().enumerate() {
-        out[i * 2] = (g >> 8) as u8;
-        out[i * 2 + 1] = *g as u8;
-    }
-    true
+    Some(match ip.parse::<core::net::IpAddr>().ok()? {
+        core::net::IpAddr::V4(addr) => NetAddr::V4(addr.octets(), port),
+        core::net::IpAddr::V6(addr) => NetAddr::V6(addr.octets(), port),
+    })
 }
 
 /// UDP tracker protocol (BEP-15).
@@ -361,9 +308,18 @@ pub mod udp {
         out
     }
 
-    /// Parse an announce response.
+    /// Parse an IPv4 announce response.
     pub fn parse_announce_response(buf: &[u8], tid: u32) -> Result<TrackerResponse> {
-        if buf.len() < 20 {
+        parse_announce_response_family(buf, tid, false)
+    }
+
+    /// BEP-15 compact peers use the address family of the tracker connection.
+    pub(crate) fn parse_announce_response_family(
+        buf: &[u8],
+        tid: u32,
+        ipv6: bool,
+    ) -> Result<TrackerResponse> {
+        if buf.len() < 8 {
             return Err(Error::Tracker);
         }
         let action = be32(&buf[0..4]);
@@ -378,7 +334,7 @@ pub mod udp {
                 ..Default::default()
             });
         }
-        if action != ACTION_ANNOUNCE {
+        if action != ACTION_ANNOUNCE || buf.len() < 20 {
             return Err(Error::Tracker);
         }
         let mut out = TrackerResponse {
@@ -388,13 +344,17 @@ pub mod udp {
             ..Default::default()
         };
         let rest = &buf[20..];
-        if rest.len().is_multiple_of(6) {
-            for c in rest.as_chunks::<6>().0 {
-                if let Some(a) = NetAddr::from_compact6(c) {
-                    out.peers.push(a);
-                }
-            }
+        let width = if ipv6 { 18 } else { 6 };
+        if !rest.len().is_multiple_of(width) {
+            return Err(Error::Tracker);
         }
+        let decode = if ipv6 {
+            NetAddr::from_compact18
+        } else {
+            NetAddr::from_compact6
+        };
+        out.peers
+            .extend(rest.chunks_exact(width).filter_map(decode));
         Ok(out)
     }
 
@@ -511,6 +471,38 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_peers_preserve_ipv6_and_skip_invalid_ports() {
+        use crate::bencode::{bytes, dict, encode_to_vec, int, list};
+        let peer = |ip: &str, port| dict(vec![(b"ip", bytes(ip)), (b"port", int(port))]);
+        let body = encode_to_vec(&dict(vec![(
+            b"peers",
+            list(vec![
+                peer("[2001:db8::1]", 6881),
+                peer("::ffff:192.0.2.2", 80),
+                peer("192.0.2.1", 65537),
+                peer("192.0.2.2", -1),
+                peer("192.0.2.3", 0),
+            ]),
+        )]));
+        let peers = parse_tracker_response(&body).unwrap().peers;
+        assert_eq!(
+            peers,
+            [
+                NetAddr::V6(
+                    core::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets(),
+                    6881
+                ),
+                NetAddr::V6(
+                    core::net::Ipv4Addr::new(192, 0, 2, 2)
+                        .to_ipv6_mapped()
+                        .octets(),
+                    80
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn parse_failure() {
         let body = crate::bencode::encode_to_vec(&crate::bencode::dict(vec![(
             b"failure reason",
@@ -518,6 +510,24 @@ mod tests {
         )]));
         let r = parse_tracker_response(&body).unwrap();
         assert!(r.failure.is_some());
+    }
+
+    #[test]
+    fn ipv6_udp_announce_returns_one_peer_per_eighteen_bytes() {
+        let mut response = vec![0; 20];
+        response[3] = udp::ACTION_ANNOUNCE as u8;
+        response[7] = 7;
+        let endpoints = [
+            NetAddr::V6([0x20; 16], 6881),
+            NetAddr::V6([0x26; 16], 51413),
+        ];
+        for peer in endpoints {
+            response.extend(peer.to_compact18().unwrap());
+        }
+        let parsed = udp::parse_announce_response_family(&response, 7, true).unwrap();
+        assert_eq!(parsed.peers, endpoints);
+        response.pop();
+        assert!(udp::parse_announce_response_family(&response, 7, true).is_err());
     }
 
     #[test]

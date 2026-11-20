@@ -4,7 +4,7 @@
 //! the offline, no_std source for that mapping (an online geo API would be
 //! slow, rate-limited and often unreachable from CN networks).
 //!
-//! Data: IP2Location LITE DB1 (CC-BY-SA 4.0, https://lite.ip2location.com),
+//! Data: IP2Location LITE DB1 (CC-BY-SA 4.0, <https://lite.ip2location.com>),
 //! aggregated to /16 granularity by address-coverage majority. The table is
 //! sorted by prefix for binary search. Private / unallocated ranges map to
 //! the empty code `[0, 0]` and render without a flag.
