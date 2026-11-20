@@ -6,7 +6,6 @@ rust-version = "1.95"
 license-file = "LICENSE"
 authors = ["blueokanna, HyphenTeam"]
 description = "A no_std BitTorrent v1/v2 engine with std adapters for IPFS/UnixFS via Kubo and direct HTTP(S)/FTP transfers via curl."
-homepage = "https://github.com/blueokanna/TypeBit"
 repository = "https://github.com/blueokanna/TypeBit"
 documentation = "https://docs.rs/typebit"
 readme = "README.md"

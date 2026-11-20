@@ -296,8 +296,8 @@ impl Bitfield {
         let first_mask = !((1u64 << (from % 64)) - 1);
         n += (self.words[w0] & first_mask).count_ones();
         // middle words are fully in range
-        for w in (w0 + 1)..w1 {
-            n += self.words[w].count_ones();
+        for word in &self.words[w0 + 1..w1] {
+            n += word.count_ones();
         }
         // last word: bits `0 .. (to-1) % 64 + 1`
         let last_bits = (to - 1) % 64 + 1;

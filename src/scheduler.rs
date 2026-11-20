@@ -169,49 +169,34 @@ impl Scheduler {
         let pl = torrent.piece_length as u64;
         let total = torrent.total_size.max(1);
         let edge = self.cfg.edge_bytes.min(total / 10).max(pl);
-        let head_pieces = (edge / pl).max(1) as usize;
-        let tail_pieces = (edge / pl).max(1) as usize;
+        let edge_pieces = (edge / pl).min(n as u64) as usize;
+        let tail_start = n - edge_pieces;
         match self.goal {
             ContentGoal::Streaming => {
                 // head pieces: absolute top; tail pieces: high; middle:
                 // sequential from head (later middle = lower).
-                for p in 0..n {
-                    let idx = p as i64;
-                    if (p as u64) < head_pieces as u64 {
-                        self.task[p] = 3000;
-                    } else if p >= n.saturating_sub(tail_pieces) {
-                        self.task[p] = 2000;
+                for (p, score) in self.task.iter_mut().enumerate() {
+                    *score = if p < edge_pieces {
+                        3000
+                    } else if p >= tail_start {
+                        2000
                     } else {
                         // sequential preference for smooth playback
-                        self.task[p] = 1000 - idx;
-                    }
+                        1000 - p as i64
+                    };
                 }
             }
             ContentGoal::Extract => {
-                for p in 0..n {
-                    if p >= n.saturating_sub(tail_pieces) {
-                        self.task[p] = 2000; // central directory at the end
-                    } else if (p as u64) < head_pieces as u64 {
-                        self.task[p] = 1500; // local file headers
-                    } else {
-                        self.task[p] = 0;
-                    }
-                }
+                self.task[..edge_pieces].fill(1500); // local file headers
+                self.task[edge_pieces..].fill(0);
+                self.task[tail_start..].fill(2000); // central directory takes precedence
             }
             ContentGoal::Load => {
-                for p in 0..n {
-                    if (p as u64) < head_pieces as u64 {
-                        self.task[p] = 1500; // metadata / manifest / shards index
-                    } else {
-                        self.task[p] = 0;
-                    }
-                }
+                self.task[..edge_pieces].fill(1500); // metadata / manifest / shards index
+                self.task[edge_pieces..].fill(0);
             }
-            ContentGoal::Generic => {
-                self.task.iter_mut().for_each(|t| *t = 0);
-            }
+            ContentGoal::Generic => self.task.fill(0),
         }
-        let _ = total;
     }
 
     /// Update per-piece availability counts (number of peers holding the
@@ -313,6 +298,24 @@ mod tests {
         assert!(s.utility(0) > s.utility(128));
         // tail pieces high too
         assert!(s.utility(255) > s.utility(128));
+    }
+
+    #[test]
+    fn forced_goal_replaces_streaming_scores_even_when_edges_overlap() {
+        let cfg = SchedulerConfig::default();
+        let video = make_torrent("movie.mp4", 3 * 16384, 16384, 3);
+        let extract = Scheduler::with_goal(&video, ContentGoal::Extract, cfg);
+        assert_eq!(
+            extract.utilities(),
+            &[1500 * cfg.alpha, 0, 2000 * cfg.alpha]
+        );
+        let load = Scheduler::with_goal(&video, ContentGoal::Load, cfg);
+        assert_eq!(load.utilities(), &[1500 * cfg.alpha, 0, 0]);
+
+        let single = make_torrent("clip.mp4", 1024, 16384, 1);
+        assert_eq!(Scheduler::new(&single, cfg).utility(0), 3000 * cfg.alpha);
+        let extract = Scheduler::with_goal(&single, ContentGoal::Extract, cfg);
+        assert_eq!(extract.utility(0), 2000 * cfg.alpha);
     }
 
     #[test]
