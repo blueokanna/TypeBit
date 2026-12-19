@@ -1,8 +1,5 @@
-//! Piece hash verification, optionally offloaded to a `std` worker pool so
-//! the engine loop keeps pumping I/O while SHA-1 / SHA-256 runs on other
-//! cores. Under `no_std`, [`VerifyPool`] is a no-op handle (inline
-//! verification). Both paths share the pure [`verify_piece`] function, so
-//! pooled and inline results are guaranteed identical.
+//! Piece verification with bounded ownership of payloads. Jobs that cannot
+//! be queued stay with the caller for inline verification.
 
 use crate::metainfo::{InfoHash, TorrentKind};
 use alloc::vec::Vec;
@@ -28,6 +25,7 @@ impl From<TorrentKind> for HashKind {
 }
 
 /// A verification task (all data owned, so it can cross threads freely).
+#[derive(Debug)]
 pub struct VerifyJob {
     /// Owning torrent (routes the result back to its session).
     pub torrent: InfoHash,
@@ -91,61 +89,105 @@ pub fn verify_piece(kind: HashKind, len: u32, data: &[u8], expect: &[u8]) -> boo
 mod pool {
     use super::{VerifyJob, VerifyResult};
     use alloc::vec::Vec;
+    use core::cell::Cell;
     use std::sync::mpsc;
 
     pub(crate) struct VerifyPoolInner {
-        txs: Vec<mpsc::Sender<VerifyJob>>,
-        rxs: Vec<mpsc::Receiver<VerifyResult>>,
+        txs: Vec<mpsc::SyncSender<(u64, VerifyJob)>>,
+        rx: mpsc::Receiver<(u64, VerifyResult)>,
+        generation: Cell<u64>,
+        cursor: Cell<usize>,
+        outstanding: Cell<usize>,
+        pub(super) bytes: Cell<u64>,
+        budget: u64,
         workers: Vec<std::thread::JoinHandle<()>>,
     }
 
     impl VerifyPoolInner {
-        pub(crate) fn spawn(workers: usize) -> Self {
-            let n = workers.max(1);
+        pub(crate) fn spawn(workers: usize, budget: u64) -> Self {
+            let n = workers.clamp(1, 32);
             let mut txs = Vec::with_capacity(n);
-            let mut rxs = Vec::with_capacity(n);
+            // One result per accepted job. Credits include completed jobs
+            // until poll consumes them, so workers never block during drop.
+            let (results, rx) = mpsc::channel();
             let mut handles = Vec::with_capacity(n);
-            for _ in 0..n {
-                let (job_tx, job_rx) = mpsc::channel::<VerifyJob>();
-                let (res_tx, res_rx) = mpsc::channel::<VerifyResult>();
-                txs.push(job_tx);
-                rxs.push(res_rx);
-                handles.push(std::thread::spawn(move || {
-                    while let Ok(job) = job_rx.recv() {
-                        let ok = super::verify_piece(job.kind, job.len, &job.data, &job.expect);
-                        if res_tx
-                            .send(VerifyResult {
-                                torrent: job.torrent,
-                                piece: job.piece,
-                                ok,
-                                data: job.data,
-                            })
-                            .is_err()
-                        {
-                            break;
+            for i in 0..n {
+                let (job_tx, job_rx) = mpsc::sync_channel::<(u64, VerifyJob)>(2);
+                let res_tx = results.clone();
+                let worker = std::thread::Builder::new()
+                    .name(format!("typebit-verify-{i}"))
+                    .spawn(move || {
+                        while let Ok((generation, job)) = job_rx.recv() {
+                            let ok = super::verify_piece(job.kind, job.len, &job.data, &job.expect);
+                            if res_tx
+                                .send((
+                                    generation,
+                                    VerifyResult {
+                                        torrent: job.torrent,
+                                        piece: job.piece,
+                                        ok,
+                                        data: job.data,
+                                    },
+                                ))
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                }));
+                    });
+                let Ok(worker) = worker else { break };
+                handles.push(worker);
+                txs.push(job_tx);
             }
             VerifyPoolInner {
                 txs,
-                rxs,
+                rx,
+                generation: Cell::new(0),
+                cursor: Cell::new(0),
+                outstanding: Cell::new(0),
+                bytes: Cell::new(0),
+                budget,
                 workers: handles,
             }
         }
 
-        pub(crate) fn submit(&self, job: VerifyJob) {
-            let idx = (job.piece as usize) % self.txs.len();
-            let _ = self.txs[idx].send(job);
-        }
-
-        pub(crate) fn poll(&self) -> Option<VerifyResult> {
-            for rx in &self.rxs {
-                if let Ok(res) = rx.try_recv() {
-                    return Some(res);
+        pub(crate) fn submit(
+            &self,
+            mut job: VerifyJob,
+            generation: &mut u64,
+        ) -> Result<(), VerifyJob> {
+            let n = self.txs.len();
+            let bytes = job.data.capacity() as u64;
+            if self.outstanding.get() >= n * 2 || bytes > self.budget - self.bytes.get() {
+                return Err(job);
+            }
+            if *generation == 0 {
+                *generation = self.generation.get().wrapping_add(1).max(1);
+                self.generation.set(*generation);
+            }
+            for i in 0..n {
+                let idx = (self.cursor.get() + i) % n;
+                match self.txs[idx].try_send((*generation, job)) {
+                    Ok(()) => {
+                        self.cursor.set((idx + 1) % n);
+                        self.outstanding.set(self.outstanding.get() + 1);
+                        self.bytes.set(self.bytes.get() + bytes);
+                        return Ok(());
+                    }
+                    Err(
+                        mpsc::TrySendError::Disconnected((_, j)) | mpsc::TrySendError::Full((_, j)),
+                    ) => job = j,
                 }
             }
-            None
+            Err(job)
+        }
+
+        pub(crate) fn poll(&self) -> Option<(u64, VerifyResult)> {
+            let (generation, res) = self.rx.try_recv().ok()?;
+            self.outstanding.set(self.outstanding.get() - 1);
+            self.bytes
+                .set(self.bytes.get() - res.data.capacity() as u64);
+            Some((generation, res))
         }
     }
 
@@ -168,33 +210,64 @@ pub struct VerifyPool {
 }
 
 impl VerifyPool {
-    /// Spawn `workers` verification threads (no-op handle under `no_std`).
+    /// Start up to 32 workers with a 64 MiB payload budget.
     pub fn spawn(workers: usize) -> Self {
+        Self::with_budget(workers, 64 << 20)
+    }
+
+    /// Limit the total capacity of pieces waiting, hashing or awaiting pickup.
+    pub fn with_budget(workers: usize, budget: u64) -> Self {
         #[cfg(feature = "std")]
         {
             VerifyPool {
-                inner: pool::VerifyPoolInner::spawn(workers),
+                inner: pool::VerifyPoolInner::spawn(workers, budget),
             }
         }
         #[cfg(not(feature = "std"))]
         {
-            let _ = workers;
+            let _ = (workers, budget);
             VerifyPool {}
         }
     }
 
-    /// Queue a verification task.
-    pub fn submit(&self, job: VerifyJob) {
+    /// Non-blocking admission. Returns the original job when full, when no
+    /// worker could start, or when built without `std`.
+    pub fn submit(&self, job: VerifyJob) -> Result<(), VerifyJob> {
+        self.submit_for(job, &mut 0)
+    }
+
+    // Assign a fresh generation on the first submission after a session
+    // starts. Late results cannot match a re-added torrent with the same hash.
+    pub(crate) fn submit_for(&self, job: VerifyJob, generation: &mut u64) -> Result<(), VerifyJob> {
         #[cfg(feature = "std")]
-        self.inner.submit(job);
+        {
+            self.inner.submit(job, generation)
+        }
         #[cfg(not(feature = "std"))]
         {
-            let _ = job;
+            let _ = generation;
+            Err(job)
+        }
+    }
+
+    /// Payload capacity held by all outstanding jobs, including ready results.
+    pub fn buffered_bytes(&self) -> u64 {
+        #[cfg(feature = "std")]
+        {
+            self.inner.bytes.get()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            0
         }
     }
 
     /// Non-blocking poll for a completed result.
     pub fn poll(&self) -> Option<VerifyResult> {
+        self.poll_tagged().map(|(_, result)| result)
+    }
+
+    pub(crate) fn poll_tagged(&self) -> Option<(u64, VerifyResult)> {
         #[cfg(feature = "std")]
         {
             self.inner.poll()
@@ -283,11 +356,12 @@ mod tests {
                 kind: HashKind::Sha1,
                 expect: expect.clone(),
                 data: data.clone(),
-            });
+            })
+            .unwrap();
         }
         let mut got = 0;
-        let mut attempts = 0u32;
-        while got < 4 && attempts < 100_000 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while got < 4 && std::time::Instant::now() < deadline {
             if let Some(res) = pool.poll() {
                 assert!(res.ok, "piece {} should verify", res.piece);
                 assert_eq!(res.torrent, torrent);
@@ -295,9 +369,33 @@ mod tests {
                 got += 1;
             } else {
                 std::thread::yield_now();
-                attempts += 1;
             }
         }
         assert_eq!(got, 4, "all four jobs must complete");
+        assert_eq!(pool.buffered_bytes(), 0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn verification_budget_includes_uncollected_results() {
+        let pool = VerifyPool::with_budget(2, 16_384);
+        let job = || VerifyJob {
+            torrent: InfoHash::v1([1; 20]),
+            piece: 0,
+            len: 16_384,
+            kind: HashKind::Sha1,
+            expect: vec![0; 20],
+            data: vec![7; 16_384],
+        };
+        pool.submit(job()).unwrap();
+        let returned = pool.submit(job()).unwrap_err();
+        assert_eq!(returned.data, vec![7; 16_384]);
+        assert_eq!(pool.buffered_bytes(), 16_384);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pool.poll().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        pool.submit(returned).unwrap();
     }
 }

@@ -188,7 +188,11 @@ fn direct_https_ftp_and_wrappers() {
             "{path}"
         );
     }
-    let mut wrong_size = parse_link(&https).unwrap().url_source().unwrap().clone();
+    let mut wrong_size = parse_link(&format!("{base}/oversized"))
+        .unwrap()
+        .url_source()
+        .unwrap()
+        .clone();
     wrong_size.expected = Some(ContentId::Sha256([0; 32], 1));
     let mut rejected = Vec::new();
     assert!(wrong_size

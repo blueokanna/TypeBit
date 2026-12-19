@@ -1,4 +1,4 @@
-//! Magnet URI parsing (BEP-9 / BEP-53).
+//! TypeBit content links and BitTorrent magnet URIs.
 //!
 //! Supports `urn:btih` (v1), `urn:btmh` (v2 multihash),
 //! `dn`, repeated `tr`, `x.pe`, `ws` and `as` fields, with percent-decoding.
@@ -8,6 +8,9 @@ use crate::metainfo::InfoHash;
 use crate::platform::NetAddr;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+pub(crate) const MAX_URI_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HINTS: usize = 256;
 
 /// A parsed magnet link.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -29,26 +32,76 @@ pub struct Magnet {
 }
 
 impl Magnet {
-    /// Parse a magnet URI string.
+    /// Parse `magnet:?xt=…` or `typebit://<40 or 64 hex digits>[?…]`.
     pub fn parse(uri: &str) -> Result<Magnet> {
-        let (scheme, rest) = uri.split_once(":?").ok_or(Error::Magnet)?;
-        if !scheme.eq_ignore_ascii_case("magnet") || uri.len() > 64 * 1024 {
+        Self::parse_link(uri).map(|(magnet, _)| magnet)
+    }
+
+    /// Preserve the scheme for the engine's built-in tracker policy.
+    pub(crate) fn parse_link(uri: &str) -> Result<(Self, bool)> {
+        if uri.len() > MAX_URI_BYTES || uri.chars().any(char::is_control) {
             return Err(Error::Magnet);
         }
+        let (scheme, payload) = uri.split_once(':').ok_or(Error::Magnet)?;
+        let native = scheme.eq_ignore_ascii_case("typebit");
         let mut m = Magnet::default();
         let mut v1 = None;
         let mut v2 = None;
-        for part in rest.split('&') {
+        let query = if native {
+            if uri.contains('#') || uri.chars().any(char::is_whitespace) {
+                return Err(Error::Magnet);
+            }
+            let body = payload.strip_prefix("//").ok_or(Error::Magnet)?;
+            let (id, query) = body.split_once('?').unwrap_or((body, ""));
+            let hash = InfoHash::from_hex(id)?;
+            if hash.is_v1() {
+                v1 = Some(hash);
+            } else {
+                v2 = Some(hash);
+            }
+            query
+        } else if scheme.eq_ignore_ascii_case("magnet") {
+            payload.strip_prefix('?').ok_or(Error::Magnet)?
+        } else {
+            return Err(Error::Magnet);
+        };
+        for part in query.split('&') {
             if part.is_empty() {
                 continue;
             }
             let (k, v) = match part.split_once('=') {
                 Some(p) => p,
+                None if native => return Err(Error::Magnet),
                 None => (part, ""),
             };
+            if native && !matches!(k, "dn" | "btih" | "tr" | "x.pe" | "ws" | "as") {
+                return Err(Error::Magnet);
+            }
+            let decode = || {
+                let (bytes, valid) = decode_escapes(v);
+                if native && !valid {
+                    return Err(Error::Magnet);
+                }
+                let text = match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(e) if !native => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                    Err(_) => return Err(Error::Magnet),
+                };
+                if text.chars().any(char::is_control) {
+                    return Err(Error::Magnet);
+                }
+                Ok(text)
+            };
             match k {
+                "btih" if native => {
+                    let hash = InfoHash::from_hex(v)?;
+                    if v2.is_none() || !hash.is_v1() || v1.replace(hash).is_some() {
+                        return Err(Error::Magnet);
+                    }
+                }
                 "xt" => {
-                    let v = String::from_utf8_lossy(&percent_decode(v)).to_ascii_lowercase();
+                    let mut v = decode()?;
+                    v.make_ascii_lowercase();
                     if let Some(h) = v.strip_prefix("urn:btih:") {
                         let hash = match h.len() {
                             32 => base32_decode_sha1(h).map(InfoHash::v1),
@@ -70,23 +123,22 @@ impl Magnet {
                         }
                     }
                 }
-                "dn" => m.name = Some(String::from_utf8_lossy(&percent_decode(v)).into_owned()),
-                "tr" => m
-                    .trackers
-                    .push(String::from_utf8_lossy(&percent_decode(v)).into_owned()),
+                "dn" if native && m.name.is_some() => return Err(Error::Magnet),
+                "dn" => m.name = Some(decode()?),
+                "tr" => m.trackers.push(decode()?),
                 "x.pe" | "x.pe1" => {
-                    let v = String::from_utf8_lossy(&percent_decode(v)).into_owned();
-                    if let Some(a) = parse_endpoint(&v) {
+                    if let Some(a) = parse_endpoint(&decode()?) {
                         m.peers.push(a);
+                    } else if native {
+                        return Err(Error::Magnet);
                     }
                 }
-                "ws" => m
-                    .web_seeds
-                    .push(String::from_utf8_lossy(&percent_decode(v)).into_owned()),
-                "as" => m
-                    .sources
-                    .push(String::from_utf8_lossy(&percent_decode(v)).into_owned()),
+                "ws" => m.web_seeds.push(decode()?),
+                "as" => m.sources.push(decode()?),
                 _ => {}
+            }
+            if native && m.hint_count() > MAX_HINTS {
+                return Err(Error::TooLarge);
             }
         }
         m.info_hash = v2.or(v1);
@@ -96,7 +148,32 @@ impl Magnet {
         if m.info_hash.is_none() {
             return Err(Error::Magnet);
         }
-        Ok(m)
+        if native {
+            m.validate_sources()?;
+        }
+        Ok((m, native))
+    }
+
+    fn validate_sources(&self) -> Result<()> {
+        let http = |url: &str| {
+            (url.starts_with("http://") || url.starts_with("https://"))
+                && !url.contains(['#', '\\'])
+                && crate::tracker::validate_http_tracker(url)
+        };
+        if self.peers.iter().any(|p| p.port() == 0)
+            || self.web_seeds.iter().chain(&self.sources).any(|s| !http(s))
+            || self
+                .trackers
+                .iter()
+                .any(|s| !http(s) && crate::tracker::udp_endpoint(s).is_none())
+        {
+            return Err(Error::Magnet);
+        }
+        Ok(())
+    }
+
+    fn hint_count(&self) -> usize {
+        self.trackers.len() + self.peers.len() + self.web_seeds.len() + self.sources.len()
     }
 
     /// Render back to a magnet URI (re-encoding the info hash).
@@ -116,13 +193,58 @@ impl Magnet {
             s.push_str("&xt=urn:btih:");
             s.push_str(&v1.to_hex());
         }
+        self.append_hints(&mut s);
+        s
+    }
+
+    /// Preserve the supplied hints, including any tracker credentials. Use
+    /// [`InfoHash::to_typebit_uri`] to share only the content identity.
+    pub fn to_typebit_uri(&self) -> Result<String> {
+        let hash = self.info_hash.ok_or(Error::Magnet)?;
+        if self.hint_count() > MAX_HINTS {
+            return Err(Error::TooLarge);
+        }
+        let mut remaining = MAX_URI_BYTES;
+        for value in self
+            .name
+            .iter()
+            .chain(&self.trackers)
+            .chain(&self.web_seeds)
+            .chain(&self.sources)
+        {
+            remaining = remaining.checked_sub(value.len()).ok_or(Error::TooLarge)?;
+            if value.chars().any(char::is_control) {
+                return Err(Error::Magnet);
+            }
+        }
+        self.validate_sources()?;
+        let mut s = hash.to_typebit_uri();
+        let start = s.len();
+        if let Some(v1) = self.hybrid_v1 {
+            if !hash.is_v2() || !v1.is_v1() {
+                return Err(Error::Magnet);
+            }
+            s.push_str("&btih=");
+            s.push_str(&v1.to_hex());
+        }
+        self.append_hints(&mut s);
+        if s.len() > start {
+            s.replace_range(start..start + 1, "?");
+        }
+        if s.len() > MAX_URI_BYTES {
+            return Err(Error::TooLarge);
+        }
+        Ok(s)
+    }
+
+    fn append_hints(&self, s: &mut String) {
         if let Some(n) = &self.name {
             s.push_str("&dn=");
-            s.push_str(&percent_encode(n.as_bytes()));
+            append_encoded(s, n.as_bytes());
         }
         for t in &self.trackers {
             s.push_str("&tr=");
-            s.push_str(&percent_encode(t.as_bytes()));
+            append_encoded(s, t.as_bytes());
         }
         for p in &self.peers {
             let addr = match p {
@@ -130,20 +252,25 @@ impl Magnet {
                 NetAddr::V6(ip, port) => format!("[{}]:{port}", core::net::Ipv6Addr::from(*ip)),
             };
             s.push_str("&x.pe=");
-            s.push_str(&percent_encode(addr.as_bytes()));
+            append_encoded(s, addr.as_bytes());
         }
         for (key, values) in [("&ws=", &self.web_seeds), ("&as=", &self.sources)] {
             for v in values {
                 s.push_str(key);
-                s.push_str(&percent_encode(v.as_bytes()));
+                append_encoded(s, v.as_bytes());
             }
         }
-        s
     }
 }
 
 /// RFC 3986 percent decoding (bytes preserved).
 pub fn percent_decode(s: &str) -> Vec<u8> {
+    decode_escapes(s).0
+}
+
+// Legacy magnets preserve stray '%' bytes. Native links reject them.
+fn decode_escapes(s: &str) -> (Vec<u8>, bool) {
+    let mut valid = true;
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -157,10 +284,11 @@ pub fn percent_decode(s: &str) -> Vec<u8> {
                 continue;
             }
         }
+        valid &= b[i] != b'%';
         out.push(b[i]);
         i += 1;
     }
-    out
+    (out, valid)
 }
 
 fn hexv(c: u8) -> Option<u8> {
@@ -175,6 +303,11 @@ fn hexv(c: u8) -> Option<u8> {
 /// Percent-encode a byte string (unreserved chars kept).
 pub fn percent_encode(b: &[u8]) -> String {
     let mut out = String::with_capacity(b.len());
+    append_encoded(&mut out, b);
+    out
+}
+
+fn append_encoded(out: &mut String, b: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for &c in b {
         let ok = c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~');
@@ -186,7 +319,6 @@ pub fn percent_encode(b: &[u8]) -> String {
             out.push(HEX[(c & 0xf) as usize] as char);
         }
     }
-    out
 }
 
 fn parse_endpoint(s: &str) -> Option<NetAddr> {

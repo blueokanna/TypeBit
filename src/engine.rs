@@ -22,6 +22,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 pub use engine_events::EngineEvent;
 
+#[cfg(feature = "libp2p")]
+pub mod discovery;
+
 /// Per-tick disk-cache flush budget
 const CACHE_FLUSH_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -58,7 +61,7 @@ pub struct EngineConfig {
     pub lsd_interval_ms: u64,
     /// Piece-verification worker threads. `0` = auto-detect under `std`
     /// (one per core minus one, capped at 8) and inline under `no_std`.
-    /// The engine event loop never blocks on hashing either way.
+    /// Saturation falls back to inline hashing. Explicit counts are capped at 32.
     pub verify_workers: usize,
     /// SOCKS5 proxy for anonymous operation (Tor / I2P). When set, the
     /// engine runs **outbound-only**: no inbound connections, no DHT, no
@@ -132,6 +135,10 @@ pub struct EngineStats {
     pub cache_clean_budget: u64,
     /// Dirty blocks awaiting flush (write-back queue depth).
     pub cache_dirty_entries: usize,
+    /// Payload capacity held by verification workers and their queues.
+    pub verification_bytes: u64,
+    /// Capacity held by incomplete peer blocks and web seed data.
+    pub assembly_bytes: u64,
     /// Payload bytes received but discarded this session.
     pub discarded_bytes: u64,
     /// Live peer connections across all sessions (non-Closed).
@@ -232,6 +239,8 @@ pub struct Engine<H: Host> {
     /// Piece-verification worker pool (real threads under `std`; `None`
     /// means inline verification).
     verify_pool: Option<VerifyPool>,
+    #[cfg(feature = "libp2p")]
+    discovery: Option<alloc::boxed::Box<discovery::Discovery>>,
     /// BEP-29 uTP transport — shares the UDP socket with DHT/LSD.
     utp: crate::utp::UtpManager,
 }
@@ -306,11 +315,10 @@ impl<H: Host> Engine<H> {
                 } else {
                     cfg.verify_workers
                 };
-                if workers > 0 {
-                    Some(VerifyPool::spawn(workers))
-                } else {
-                    None
-                }
+                Some(VerifyPool::with_budget(
+                    workers,
+                    cfg.cache_bytes.clamp(1 << 20, 64 << 20),
+                ))
             }
             #[cfg(not(feature = "std"))]
             {
@@ -361,6 +369,8 @@ impl<H: Host> Engine<H> {
             last_dht_find_node: now,
             dht_refresh_serial: 0,
             verify_pool,
+            #[cfg(feature = "libp2p")]
+            discovery: None,
             utp: crate::utp::UtpManager::new(),
         }
     }
@@ -408,20 +418,47 @@ impl<H: Host> Engine<H> {
         Ok(hash)
     }
 
-    /// Add a torrent from a magnet URI (metadata will be fetched).
+    /// Add a magnet or TypeBit URI. Metadata is fetched after `start`.
     pub fn add_magnet(&mut self, uri: &str, save_dir: &str) -> Result<InfoHash> {
-        let magnet = Magnet::parse(uri)?;
+        let (magnet, native) = Magnet::parse_link(uri)?;
+        self.add_parsed_link(magnet, native, save_dir)
+    }
+
+    /// Add a torrent link, including Thunder, QQDL and FlashGet wrappers.
+    /// TypeBit links omit built-in trackers. Explicit trackers are retained.
+    pub fn add_link(&mut self, uri: &str, save_dir: &str) -> Result<InfoHash> {
+        let (magnet, native) = crate::links::torrent_link(uri)?;
+        self.add_parsed_link(magnet, native, save_dir)
+    }
+
+    fn add_parsed_link(
+        &mut self,
+        magnet: Magnet,
+        native: bool,
+        save_dir: &str,
+    ) -> Result<InfoHash> {
         let hash = magnet.info_hash.ok_or(Error::Magnet)?;
         if self.sessions.contains_key(&hash) {
             return Err(Error::InvalidInput);
         }
         let mut cfg = self.cfg.session.clone();
+        cfg.use_default_trackers &= !native;
         cfg.save_dir = String::from(save_dir);
         cfg.proxy = self.cfg.proxy.clone();
         cfg.listen_port = self.cfg.listen_port;
         let session = TorrentSession::from_magnet(&magnet, cfg, self.host.now_ms())?;
         self.sessions.insert(hash, session);
         Ok(hash)
+    }
+
+    /// Share a public torrent without exposing tracker credentials, file
+    /// names or local addresses. Requires resolved, non-private metadata.
+    pub fn typebit_uri(&self, hash: &InfoHash) -> Result<String> {
+        let torrent = self.metainfo(hash).ok_or(Error::NotFound)?;
+        if torrent.private {
+            return Err(Error::NotSupported);
+        }
+        Ok(hash.to_typebit_uri())
     }
 
     /// Start a torrent.
@@ -582,6 +619,8 @@ impl<H: Host> Engine<H> {
             .ok_or(Error::NotFound)?
             .stop(&mut ctx)?;
         self.sessions.remove(hash);
+        #[cfg(feature = "libp2p")]
+        self.untrack_libp2p(hash);
         let conns: Vec<ConnId> = self
             .conn_owner
             .iter()
@@ -616,6 +655,11 @@ impl<H: Host> Engine<H> {
                 dht: self.dht.as_mut(),
                 events: &mut self.events,
             })
+    }
+
+    /// Current state of a loaded torrent, including a failed run.
+    pub fn session_status(&self, hash: &InfoHash) -> Option<crate::session::SessionStatus> {
+        self.sessions.get(hash).map(|s| s.status)
     }
 
     /// Progress of a torrent (0..=1).
@@ -832,8 +876,7 @@ impl<H: Host> Engine<H> {
             dht: self.dht.as_mut(),
             events: &mut self.events,
         };
-        s.install_torrent(t, &mut ctx);
-        Ok(())
+        s.install_torrent(t, &mut ctx)
     }
 
     /// Best-effort removal of the active NAT/firewall port mapping.
@@ -1008,6 +1051,12 @@ impl<H: Host> Engine<H> {
     /// Advance the whole engine. Call on a fixed cadence.
     pub fn tick(&mut self) -> Result<()> {
         let now = self.host.now_ms();
+        #[cfg(feature = "libp2p")]
+        if self.cfg.proxy.is_some() {
+            self.discovery = None;
+        } else if let Some(d) = &mut self.discovery {
+            d.drive(&mut self.sessions, now);
+        }
         for _ in 0..16 {
             match self.host.tcp_accept() {
                 Ok((conn, addr)) => self.on_inbound_connection(conn, addr),
@@ -1141,6 +1190,7 @@ impl<H: Host> Engine<H> {
             self.bootstrap_dht(now);
         }
         self.pump_http_jobs(now);
+        let mut io_result = Ok(());
         let mut hashes: Vec<InfoHash> = self.sessions.keys().copied().collect();
         if let Some(last) = self.last_download_turn {
             let start = hashes.partition_point(|h| *h <= last);
@@ -1159,7 +1209,7 @@ impl<H: Host> Engine<H> {
                 events: &mut self.events,
             };
             if let Some(s) = self.sessions.get_mut(&h) {
-                s.tick(&mut ctx);
+                io_result = io_result.and(s.tick_checked(&mut ctx));
             }
             if self.cache.tick_down_budget() < budget {
                 self.last_download_turn = Some(h);
@@ -1200,18 +1250,7 @@ impl<H: Host> Engine<H> {
         }
         self.global_down
             .consume(down_budget - self.cache.tick_down_budget(), now);
-        let pending: Vec<(InfoHash, u32, Vec<u8>)> = self
-            .sessions
-            .iter_mut()
-            .flat_map(|(h, s)| {
-                let h = *h;
-                s.take_pending_verify()
-                    .into_iter()
-                    .map(move |(p, b)| (h, p, b))
-            })
-            .collect();
-        let mut io_result = Ok(());
-        if !pending.is_empty() {
+        {
             let mut ctx = SessionCtx {
                 host: &mut self.host,
                 cache: &mut self.cache,
@@ -1221,37 +1260,30 @@ impl<H: Host> Engine<H> {
                 dht: self.dht.as_mut(),
                 events: &mut self.events,
             };
-            for (h, piece, buf) in pending {
-                if let Some(s) = self.sessions.get_mut(&h) {
-                    if let Some(pool) = self.verify_pool.as_ref() {
-                        let (job, buf) = s.build_verify_job(piece, buf);
-                        if let Some(job) = job {
-                            pool.submit(job);
-                            continue;
-                        }
-                        // job could not be built → fall through to inline
-                        let (ok, data) = s.verify_inline(piece, buf);
-                        io_result = io_result.and(s.on_verified(piece, ok, data, &mut ctx));
-                        continue;
+            if let Some(pool) = &self.verify_pool {
+                while let Some((generation, res)) = pool.poll_tagged() {
+                    if let Some(s) = self.sessions.get_mut(&res.torrent) {
+                        io_result = io_result.and(s.on_worker_verified(generation, res, &mut ctx));
                     }
-                    let (ok, data) = s.verify_inline(piece, buf);
-                    io_result = io_result.and(s.on_verified(piece, ok, data, &mut ctx));
                 }
             }
-        }
-        if let Some(pool) = self.verify_pool.as_ref() {
-            while let Some(res) = pool.poll() {
-                let mut ctx = SessionCtx {
-                    host: &mut self.host,
-                    cache: &mut self.cache,
-                    peer_id: self.peer_id,
-                    port: self.cfg.listen_port,
-                    now,
-                    dht: self.dht.as_mut(),
-                    events: &mut self.events,
-                };
-                if let Some(s) = self.sessions.get_mut(&res.torrent) {
-                    io_result = io_result.and(s.on_verified(res.piece, res.ok, res.data, &mut ctx));
+            for s in self.sessions.values_mut() {
+                for (piece, buf) in s.take_pending_verify() {
+                    let buf = if let Some(pool) = &self.verify_pool {
+                        match s.build_verify_job(piece, buf) {
+                            (Some(job), _) => {
+                                match pool.submit_for(job, &mut s.verify_generation) {
+                                    Ok(()) => continue,
+                                    Err(job) => job.data,
+                                }
+                            }
+                            (None, buf) => buf,
+                        }
+                    } else {
+                        buf
+                    };
+                    let (ok, data) = s.verify_inline(piece, buf);
+                    io_result = io_result.and(s.on_verified(piece, ok, data, &mut ctx));
                 }
             }
         }
@@ -1372,25 +1404,10 @@ impl<H: Host> Engine<H> {
     /// fetches) to their owning sessions. The host's worker performs the
     /// requests on its own thread — the engine thread never blocks on HTTP.
     fn pump_http_jobs(&mut self, now: u64) {
-        let jobs = self.host.http_take_done();
-        if jobs.is_empty() {
-            return;
-        }
-        let hashes: Vec<InfoHash> = self.sessions.keys().copied().collect();
-        for h in hashes {
-            let owns: Vec<u64> = jobs
-                .iter()
-                .filter(|(id, _)| {
-                    self.sessions
-                        .get(&h)
-                        .map(|s| s.owns_http_job(*id))
-                        .unwrap_or(false)
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            if owns.is_empty() {
+        for (id, result) in self.host.http_take_done() {
+            let Some(s) = self.sessions.values_mut().find(|s| s.owns_http_job(id)) else {
                 continue;
-            }
+            };
             let mut ctx = SessionCtx {
                 host: &mut self.host,
                 cache: &mut self.cache,
@@ -1400,14 +1417,7 @@ impl<H: Host> Engine<H> {
                 dht: self.dht.as_mut(),
                 events: &mut self.events,
             };
-            if let Some(s) = self.sessions.get_mut(&h) {
-                for id in &owns {
-                    if let Some((_, res)) = jobs.iter().find(|(j, _)| j == id) {
-                        s.on_http_job_done(*id, res.clone(), &mut ctx);
-                        s.on_range_job_done(*id, res.clone(), &mut ctx);
-                    }
-                }
-            }
+            s.apply_http_result(id, result, &mut ctx);
         }
     }
 
@@ -2446,6 +2456,15 @@ impl<H: Host> Engine<H> {
             cache_clean: self.cache.clean_used(),
             cache_clean_budget: crate::disk_cache::DiskCache::CLEAN_BUDGET,
             cache_dirty_entries: self.cache.dirty_entries(),
+            verification_bytes: self
+                .verify_pool
+                .as_ref()
+                .map_or(0, VerifyPool::buffered_bytes),
+            assembly_bytes: self
+                .sessions
+                .values()
+                .map(TorrentSession::assembly_bytes)
+                .sum(),
             discarded_bytes: discarded,
             connected_peers: peers,
         }
@@ -2624,10 +2643,10 @@ pub mod engine_events {
         },
         /// DHT node count changed.
         DhtNodeCount(usize),
-        /// A non-fatal engine-level failure that degraded operation.
+        /// A network service is unavailable or a transfer failed on storage I/O.
         Error {
-            /// Stable machine-readable code: 0 = UDP open failed,
-            /// 1 = DHT bootstrap: no router resolvable.
+            /// 0 = UDP unavailable, 1 = no DHT router resolved,
+            /// 2 = piece write failed, 3 = selected file could not be opened.
             code: u8,
             /// Human-readable tag (e.g. `"udp_open_failed"`).
             detail: &'static str,
@@ -2662,6 +2681,89 @@ mod tests {
         ]);
         let data = crate::bencode::encode_to_vec(&dict(vec![(b"info", info)]));
         Torrent::from_bytes(&data).expect("torrent")
+    }
+
+    #[test]
+    fn native_link_preserves_explicit_tracker_but_sharing_strips_credentials() {
+        let mut engine = Engine::new(
+            crate::disk_cache::tests::MemHost::new(),
+            EngineConfig::default(),
+        );
+        let torrent = make_torrent();
+        let hash = torrent.info_hash;
+        let share = hash.to_typebit_uri();
+        let tracker = "https://tracker.invalid/announce?passkey=local-secret";
+        let uri = format!(
+            "{share}?dn=local-name&tr={}&x.pe=127.0.0.1:6881",
+            crate::magnet::percent_encode(tracker.as_bytes())
+        );
+        assert_eq!(engine.add_magnet(&uri, "/downloads"), Ok(hash));
+        assert_eq!(engine.trackers(&hash).unwrap(), [tracker]);
+        assert_eq!(engine.typebit_uri(&hash), Err(Error::NotFound));
+        engine.install_metadata(&hash, &torrent.info_raw).unwrap();
+        assert_eq!(engine.typebit_uri(&hash).unwrap(), share);
+        assert_eq!(
+            engine.add_link(&share, "/downloads"),
+            Err(Error::InvalidInput)
+        );
+        let legacy = engine
+            .add_link(
+                &format!("magnet:?xt=urn:btih:{}", "12".repeat(20)),
+                "/downloads",
+            )
+            .unwrap();
+        assert!(!engine.trackers(&legacy).unwrap().is_empty());
+    }
+
+    #[test]
+    fn newly_selected_file_open_failure_is_reported_and_retryable() {
+        use crate::session::SessionStatus;
+        let mut engine = Engine::new(
+            crate::disk_cache::tests::MemHost::new(),
+            EngineConfig {
+                dht_enabled: false,
+                lsd_enabled: false,
+                ..Default::default()
+            },
+        );
+        let t = make_torrent();
+        let hash = engine
+            .add_link(&t.info_hash.to_typebit_uri(), "/downloads")
+            .unwrap();
+        engine.set_hold_data(&hash, true).unwrap();
+        engine.start(&hash).unwrap();
+        engine.host.fail_open = true;
+        engine.install_metadata(&hash, &t.info_raw).unwrap();
+        engine.tick().unwrap();
+        engine
+            .set_file_priorities(&hash, &[FilePriority::Normal])
+            .unwrap();
+        assert_eq!(engine.tick(), Err(Error::Io));
+        assert_eq!(engine.session_status(&hash), Some(SessionStatus::Failed));
+        assert!(!engine.is_complete(&hash));
+        engine.tick().unwrap();
+        let failures = engine
+            .take_events()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    EngineEvent::Error {
+                        code: 3,
+                        detail: "file_open_failed"
+                    }
+                )
+            })
+            .count();
+        assert_eq!(failures, 1);
+        engine.host.fail_open = false;
+        engine.start(&hash).unwrap();
+        assert_eq!(
+            engine.session_status(&hash),
+            Some(SessionStatus::Downloading)
+        );
+        engine.remove_torrent(&hash).unwrap();
+        assert_eq!(engine.session_status(&hash), None);
     }
 
     #[test]
@@ -3051,6 +3153,9 @@ mod tests {
         let mut t = make_torrent();
         t.private = true;
         let hash = engine.add_torrent_obj(t, "/tmp").unwrap();
+        assert_eq!(engine.typebit_uri(&hash), Err(Error::NotSupported));
+        #[cfg(feature = "libp2p")]
+        assert_eq!(engine.track_libp2p(&hash), Err(Error::NotSupported));
         engine.start(&hash).unwrap();
         let msg = crate::lsd::build_announce(
             &hash.as_bytes().try_into().unwrap(),

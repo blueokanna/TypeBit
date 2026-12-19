@@ -128,24 +128,16 @@ impl Picker {
         total_blocks: u16,
         prefer_contiguous: bool,
     ) -> Option<u16> {
-        if tracker.is_have(piece) {
+        if piece >= tracker.piece_count() || tracker.is_have(piece) || total_blocks == 0 {
             return None;
         }
-        // contiguous: start scanning from the first missing position for
-        // locality; otherwise from a pseudo-random-ish offset derived from
-        // the piece index to spread load.
-        let start = if prefer_contiguous {
-            0u16
-        } else {
-            (piece % 97) as u16 % total_blocks.max(1)
-        };
-        for i in 0..total_blocks {
-            let b = (start + i) % total_blocks;
-            if !tracker.block_received(piece, b) && !tracker.block_requested(piece, b) {
-                return Some(b);
-            }
+        if prefer_contiguous {
+            return tracker.first_requestable(piece, total_blocks);
         }
-        None
+        let start = (piece % 97) as u16 % total_blocks;
+        (start..total_blocks)
+            .chain(0..start)
+            .find(|&b| !tracker.block_received(piece, b) && !tracker.block_requested(piece, b))
     }
 
     /// Whether endgame should activate: the number of not-yet-have pieces
@@ -159,6 +151,24 @@ impl Picker {
 mod tests {
     use super::*;
     use crate::piece::PieceTracker;
+
+    #[test]
+    fn first_gap_spans_words_and_respects_the_short_tail() {
+        let mut t = PieceTracker::new(1, 130 * crate::consts::BLOCK_LEN);
+        for block in 0..130 {
+            if block % 2 == 0 {
+                t.mark_block_received(0, block, 130);
+            } else {
+                t.mark_block_requested(0, block, 130);
+            }
+        }
+        assert_eq!(Picker::pick_block(&t, 0, 130, true), None);
+        t.clear_block_requested(0, 129, 130);
+        assert_eq!(Picker::pick_block(&t, 0, 129, true), None);
+        assert_eq!(Picker::pick_block(&t, 0, 130, true), Some(129));
+        t.clear_block_requested(0, 63, 130);
+        assert_eq!(Picker::pick_block(&t, 0, 130, true), Some(63));
+    }
 
     #[test]
     fn picks_utility_winner() {

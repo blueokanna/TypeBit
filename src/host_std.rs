@@ -3,7 +3,7 @@
 //! Complete runnable host: HTTP via `courierust` (tracker, web seeds),
 //! non-blocking TCP peers, a UDP socket (DHT + UDP trackers), file-backed
 //! disk I/O. Peer sockets are non-blocking. Direct HTTP tracker announces run
-//! on bounded background threads, as do engine DNS lookups. Disk calls and
+//! on bounded background threads, as do web seeds and engine DNS lookups. Disk calls and
 //! the synchronous HTTP and DNS hooks run on their caller's thread.
 //! `courierust` applies the HTTP timeout to transport
 //! progress on each attempt. DNS, redirects and successive reads can extend
@@ -13,6 +13,7 @@ use crate::platform::{ConnId, DiskId};
 use crate::{Error, Host, LogLevel, NetAddr};
 use courierust::courierust_client::{Client, ClientConfig, TlsSettings};
 use courierust::courierust_http::Method;
+pub use recurse_x::{Resolver, ResolverConfig};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -21,23 +22,40 @@ use std::net::{
 };
 use std::time::Duration;
 
+mod ranges;
+
 /// Hard cap on a full HTTP response body collected by [`Host::http_get`]
 /// (tracker announces, tracker lists, UPnP device descriptions). A tracker
 /// is an untrusted network peer; without this bound a hostile tracker (or
 /// a MITM on plaintext HTTP) could stream an unbounded body and exhaust
 /// memory (CWE-770). Real tracker responses with hundreds of peers are
 /// a few KB; even the community tracker list is well under 1 MiB.
-const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
 
 type TrackerJob = std::thread::JoinHandle<crate::Result<Vec<u8>>>;
 
-fn resolve_addresses(host: &str, port: u16) -> Vec<NetAddr> {
-    let mut addresses: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .into_iter()
-        .flatten()
-        .map(from_socket_addr)
-        .collect();
+fn resolve_addresses(resolver: Option<&Resolver>, host: &str, port: u16) -> Vec<NetAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return vec![from_socket_addr(SocketAddr::new(ip, port))];
+    }
+    let mut addresses: Vec<_> = match resolver {
+        Some(resolver) => {
+            let Ok(name) = recurse_x::Name::from_ascii(host) else {
+                return Vec::new();
+            };
+            resolver
+                .resolve_addresses(&name)
+                .into_iter()
+                .map(|ip| from_socket_addr(SocketAddr::new(ip, port)))
+                .collect()
+        }
+        None => (host, port)
+            .to_socket_addrs()
+            .into_iter()
+            .flatten()
+            .map(from_socket_addr)
+            .collect(),
+    };
     addresses.sort_unstable();
     addresses.dedup();
     addresses
@@ -54,7 +72,7 @@ fn get_http_body(client: &Client, url: &str, timeout_ms: u64) -> crate::Result<V
     }
     resp.body
         .collect_limited(MAX_HTTP_BODY)
-        .map(|body| body.to_vec())
+        .map(|body| body.into_vec())
         .map_err(|_| Error::Io)
 }
 
@@ -96,7 +114,7 @@ fn to_socket_addr(a: &NetAddr) -> SocketAddr {
 /// addresses (`::ffff:a.b.c.d`, as reported by dual-stack sockets) are
 /// normalized back to real IPv4 so the engine's address-family logic
 /// (subnet keys, compact encodings, LSD peer ports) sees true endpoints.
-fn from_socket_addr(sa: SocketAddr) -> NetAddr {
+pub(crate) fn from_socket_addr(sa: SocketAddr) -> NetAddr {
     match sa {
         SocketAddr::V4(v4) => NetAddr::V4(v4.ip().octets(), v4.port()),
         SocketAddr::V6(v6) => {
@@ -113,7 +131,9 @@ fn from_socket_addr(sa: SocketAddr) -> NetAddr {
 /// A complete std host: courierust HTTP + native non-blocking TCP/UDP + files.
 pub struct StdHost {
     http: Client,
+    resolver: Option<Resolver>,
     tracker_jobs: HashMap<u64, TrackerJob>,
+    ranges: Option<ranges::Workers>,
     dns_jobs: HashMap<(String, u16), std::thread::JoinHandle<Vec<NetAddr>>>,
     dns_cache: HashMap<(String, u16), (std::time::Instant, Vec<NetAddr>)>,
     next_job: u64,
@@ -153,7 +173,9 @@ impl StdHost {
             settings
         });
         StdHost {
+            resolver: None,
             tracker_jobs: HashMap::new(),
+            ranges: None,
             dns_jobs: HashMap::new(),
             dns_cache: HashMap::new(),
             next_job: 1,
@@ -171,6 +193,16 @@ impl StdHost {
             lsd_udp_dual_stack: false,
             disk: HashMap::new(),
             next_disk: 1,
+        }
+    }
+
+    /// Use a shared RecurseX resolver for engine DNS (DHT and UDP trackers).
+    /// This is exclusive. A failed lookup never falls back to the OS resolver.
+    /// HTTP clients and external processes manage their own DNS.
+    pub fn with_resolver(resolver: Resolver) -> Self {
+        Self {
+            resolver: Some(resolver),
+            ..Self::new()
         }
     }
 
@@ -294,10 +326,31 @@ impl Host for StdHost {
     }
 
     fn http_take_done(&mut self) -> Vec<(u64, crate::Result<Vec<u8>>)> {
-        self.tracker_jobs
+        let mut done: Vec<_> = self
+            .tracker_jobs
             .extract_if(|_, job| job.is_finished())
             .map(|(id, job)| (id, job.join().unwrap_or(Err(Error::Io))))
-            .collect()
+            .collect();
+        if let Some(ranges) = &mut self.ranges {
+            ranges.drain(&mut done);
+        }
+        done
+    }
+
+    fn submit_range_get(
+        &mut self,
+        url: &str,
+        start: u64,
+        end: u64,
+        timeout_ms: u64,
+    ) -> crate::Result<u64> {
+        let workers = self
+            .ranges
+            .get_or_insert_with(|| ranges::Workers::new(&self.http));
+        let id = self.next_job;
+        workers.submit(id, url, start, end, timeout_ms)?;
+        self.next_job = id.wrapping_add(1).max(1);
+        Ok(id)
     }
 
     fn http_get_range(
@@ -308,101 +361,37 @@ impl Host for StdHost {
         timeout_ms: u64,
         out: &mut alloc::vec::Vec<u8>,
     ) -> crate::Result<()> {
-        let window = range_end
-            .checked_sub(range_start)
-            .and_then(|len| len.checked_add(1))
-            .and_then(|len| usize::try_from(len).ok())
-            .ok_or(Error::Range)?;
-        // Engine requests are one block and share the connection pool. Larger
-        // caller-specified ranges can exceed the tracker client's body limit.
-        let large_range_client;
-        let client = if window > self.http.config().max_body {
-            if window > ClientConfig::default().max_body {
-                return Err(Error::TooLarge);
-            }
-            large_range_client = Client::with_config(ClientConfig {
-                max_body: window,
-                ..self.http.config().clone()
-            });
-            &large_range_client
+        let data = ranges::fetch(&self.http, url, range_start, range_end, timeout_ms)?;
+        if out.is_empty() {
+            *out = data;
         } else {
-            &self.http
-        };
-        let resp = client
-            .request(url, Method::GET)
-            .header("range", format!("bytes={range_start}-{range_end}"))
-            .header("accept-encoding", "identity")
-            .timeout(Duration::from_millis(timeout_ms))
-            .send()
-            .map_err(http_error)?;
-        match resp.status.as_u16() {
-            206 => {
-                let (span, total) = resp
-                    .headers
-                    .get("content-range")
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|s| s.split_once('/'))
-                    .ok_or(Error::Protocol)?;
-                let (unit, offsets) = span.split_once(' ').ok_or(Error::Protocol)?;
-                let (first, last) = offsets.split_once('-').ok_or(Error::Protocol)?;
-                if !unit.eq_ignore_ascii_case("bytes")
-                    || first.parse::<u64>() != Ok(range_start)
-                    || last.parse::<u64>() != Ok(range_end)
-                    || (total != "*" && !total.parse::<u64>().is_ok_and(|n| n > range_end))
-                {
-                    return Err(Error::Protocol);
-                }
-            }
-            200 if range_start == 0 => {}
-            200 => return Err(Error::Protocol),
-            _ => return Err(Error::Tracker),
+            out.extend(data);
         }
-        // The response must contain precisely the requested bytes.
-        let body = resp
-            .body
-            .collect_limited(window)
-            .map_err(|_| crate::Error::Io)?;
-        // Refuse anything that is not exactly the window (a mismatched
-        // body would corrupt the piece).
-        if body.len() != window {
-            return Err(crate::Error::Protocol);
-        }
-        out.extend_from_slice(&body);
         Ok(())
     }
 
     fn resolve_host(&self, host: &str, port: u16) -> Option<NetAddr> {
-        // Prefer an IPv4 address: the UDP socket is bound to `0.0.0.0`
-        // (IPv4-only), so returning an IPv6-first address (the BEP-5
-        // routers publish both families, and `getaddrinfo` may order v6
-        // first) made every bootstrap `send_to` fail with
-        // WSAEAFNOSUPPORT (os error 10047) and left the DHT with zero
-        // seeds — "magnet stuck at metadata". IPv4 is also the family the
-        // routing table and compact peer lists are overwhelmingly v4.
-        let addrs = (host, port).to_socket_addrs().ok()?;
-        let mut v6: Option<NetAddr> = None;
-        for a in addrs {
-            match from_socket_addr(a) {
-                v @ NetAddr::V4(..) => return Some(v),
-                v @ NetAddr::V6(..) => {
-                    if v6.is_none() {
-                        v6 = Some(v);
-                    }
-                }
-            }
-        }
-        v6
+        // NetAddr sorts IPv4 first for IPv4-only UDP hosts.
+        self.resolve_host_all(host, port).into_iter().next()
     }
 
     fn resolve_host_all(&self, host: &str, port: u16) -> alloc::vec::Vec<NetAddr> {
-        resolve_addresses(host, port)
+        resolve_addresses(self.resolver.as_ref(), host, port)
     }
 
     fn poll_resolve(&mut self, host: &str, port: u16) -> crate::Result<Vec<NetAddr>> {
         let now = std::time::Instant::now();
         for (key, job) in self.dns_jobs.extract_if(|_, job| job.is_finished()) {
             let records = job.join().unwrap_or_default();
-            let ttl = if records.is_empty() { 30 } else { 300 };
+            // RecurseX owns the DNS cache. Only retain the worker result
+            // briefly for callers polling between engine ticks.
+            let ttl = if self.resolver.is_some() {
+                1
+            } else if records.is_empty() {
+                30
+            } else {
+                300
+            };
             if self.dns_cache.len() >= 128 {
                 let oldest = self
                     .dns_cache
@@ -426,9 +415,10 @@ impl Host for StdHost {
         }
         if self.dns_jobs.len() < 8 && !self.dns_jobs.contains_key(&key) {
             let name = host.to_owned();
+            let resolver = self.resolver.clone();
             let job = std::thread::Builder::new()
                 .name("typebit-dns".into())
-                .spawn(move || resolve_addresses(&name, port))
+                .spawn(move || resolve_addresses(resolver.as_ref(), &name, port))
                 .map_err(|_| Error::Io)?;
             self.dns_jobs.insert(key, job);
         }
@@ -746,6 +736,51 @@ mod tests {
     }
 
     #[test]
+    fn range_workers_apply_backpressure_until_results_are_drained() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/seed", server.local_addr().unwrap());
+        let mut host = StdHost::new();
+        let ids: Vec<_> = (0..16)
+            .map(|_| host.submit_range_get(&url, 2, 4, 5000).unwrap())
+            .collect();
+        assert_eq!(
+            host.submit_range_get(&url, 2, 4, 5000),
+            Err(Error::WouldBlock)
+        );
+        let serving = std::thread::spawn(move || {
+            for _ in 0..17 {
+                let (mut stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/9\r\nContent-Length: 3\r\nConnection: close\r\n\r\ncde").unwrap();
+            }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut done = Vec::new();
+        let mut expected = ids;
+        while done.len() < 17 {
+            assert!(std::time::Instant::now() < deadline);
+            for (id, result) in host.http_take_done() {
+                assert_eq!(result.unwrap(), b"cde");
+                done.push(id);
+                if done.len() == 1 {
+                    expected.push(host.submit_range_get(&url, 2, 4, 5000).unwrap());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        serving.join().unwrap();
+        done.sort_unstable();
+        assert_eq!(done, expected);
+    }
+
+    #[test]
     fn web_seed_validates_response_range_and_returns_only_complete_windows() {
         let mut host = StdHost::new();
         let cases = [
@@ -1058,6 +1093,38 @@ mod tests {
         assert_eq!(&buf, b"abcd");
         host.disk_close(id);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recursex_hosts_apply_to_blocking_and_polled_lookups() {
+        let mut cfg = ResolverConfig::default();
+        let name = "seed.typebit.invalid";
+        cfg.dns
+            .hosts
+            .insert(
+                name,
+                &["2001:db8::1".parse().unwrap(), "192.0.2.9".parse().unwrap()],
+            )
+            .unwrap();
+        let mut host = StdHost::with_resolver(Resolver::new(cfg));
+        let expected = [
+            NetAddr::V4([192, 0, 2, 9], 9000),
+            NetAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap().octets(), 9000),
+        ];
+        assert_eq!(host.resolve_host(name, 9000), Some(expected[0]));
+        assert_eq!(host.resolve_host_all(name, 9000), expected);
+        let start = std::time::Instant::now();
+        loop {
+            match host.poll_resolve(name, 9000) {
+                Err(Error::WouldBlock) if start.elapsed() < Duration::from_secs(3) => {
+                    std::thread::yield_now()
+                }
+                result => {
+                    assert_eq!(result.unwrap(), expected);
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

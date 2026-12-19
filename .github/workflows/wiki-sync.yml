@@ -20,6 +20,7 @@ on:
     branches: [main]
     paths:
       - "docs/wiki/**"
+      - "scripts/render-wiki.py"
   workflow_dispatch:
 
 permissions:
@@ -48,10 +49,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # Drop every tracked markdown page so renames/deletions propagate.
-          git rm -r --quiet --ignore-unmatch '*.md' || true
-          # Mirror docs/wiki/ into the wiki root (Home.md = landing page;
-          # the en/zh pages live at the root with distinct file names).
-          cp -R ../repo/docs/wiki/. .
+          git rm -r --quiet --ignore-unmatch '*.md'
+          python3 ../repo/scripts/render-wiki.py "$GITHUB_REPOSITORY" .
           git add -A
           if git diff --cached --quiet; then
             echo "No wiki changes; nothing to push"

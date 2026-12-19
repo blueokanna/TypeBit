@@ -21,6 +21,26 @@ pub fn validate_http_tracker(url: &str) -> bool {
     }
 }
 
+/// Extract the authority used for BEP-15, including bracketed IPv6 literals.
+pub(crate) fn udp_endpoint(url: &str) -> Option<(&str, u16)> {
+    let authority = url.strip_prefix("udp://")?.split(['/', '?', '#']).next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    let port = port.parse::<core::num::NonZeroU16>().ok()?.get();
+    let host = if let Some(literal) = host.strip_prefix('[') {
+        let ip = literal.strip_suffix(']')?;
+        ip.parse::<core::net::Ipv6Addr>().ok()?;
+        ip
+    } else if host.is_empty()
+        || host.contains(['[', ']', ':', '@', '\\'])
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    } else {
+        host
+    };
+    Some((host, port))
+}
+
 /// Parse a plain-text tracker list (one URL per line, `#` comments allowed)
 /// — the format served by <https://cf.trackerslist.com/best.txt>.
 pub fn parse_tracker_list(text: &str) -> Vec<String> {

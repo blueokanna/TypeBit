@@ -1,18 +1,64 @@
 # Performance
 
-Numbers are only worth reading next to the command that produced them, so this
-page records both.
+## Paired loopback measurements, 2026-12-19
+
+The baseline was commit `e231d5e`. The working tree included sparse peer assembly, bounded verification and buffer reuse in the disk cache. Both checkouts used their own lockfiles, Rust 1.100.1, the release profile, default `simd` and `std` on Windows x86-64 with an Intel Core i7-11850H. The [transfer fixture](../src/engine/loopback_tests.rs) was identical in both checkouts. It started from a `.torrent` file with libp2p disabled, so the timings exclude metadata exchange and libp2p discovery.
+
+Each run transferred 32 MiB in 128 pieces over IPv4 loopback, with one verification worker per engine. One HTTP tracker waited 750 ms before failing. The other reported the same TCP peer twice. The seed's UDP port stayed silent. The test required one admitted candidate, one successful handshake and one seeder. All 84 runs passed the byte-for-byte file comparison after flushing the cache.
+
+The [comparison script](../tests/loopback_comparison.py) alternates the order of the binaries after each pair. The [raw measurements](loopback-2026-12-19.csv) preserve execution order within each batch. Values are medians with the observed minimum and maximum in parentheses.
+
+### Final build, batch 4
+
+The build with the metadata retry changes finished sooner in 9 of 12 pairs. Median completion time fell by 2.41% and the median verified payload rate rose by 9.56%. The median peak working set increased by 0.25 MiB. The slowest receiver tick took 23.35 ms, up from 22.30 ms. These results describe the local TCP workload only.
+
+| Measurement | `e231d5e` | Final build |
+|---|---:|---:|
+| First candidate, ms | 3.91 (3.51–19.98) | 3.82 (3.23–26.35) |
+| First handshake, ms | 270.48 (256.41–287.73) | 262.51 (257.05–292.29) |
+| First verified piece, ms | 312.40 (309.44–333.32) | 314.14 (310.37–329.38) |
+| All pieces verified, ms | 565.78 (542.59–607.58) | 552.12 (524.86–611.27) |
+| Verified payload after first piece, MiB/s | 125.75 (107.39–135.10) | 137.77 (105.70–148.02) |
+| Longest receiver tick per run, ms | 12.74 (1.96–22.30) | 7.28 (0.99–23.35) |
+| Process peak working set, MiB | 75.20 (75.16–75.45) | 75.45 (75.22–75.51) |
+
+### Earlier builds
+
+The source changed between batches 2 and 3 and again before batch 4. The baseline timings also varied. Each row compares the medians of runs in the same batch, with the baseline first. The last column counts pairs in which the working tree finished sooner.
+
+| Batch | Working tree | Completion, ms | Verified payload, MiB/s | Peak working set, MiB | Faster pairs |
+|---|---|---:|---:|---:|---:|
+| 1 | Buffer reuse | 679.11 → 604.46 | 87.40 → 108.02 | 75.21 → 75.39 | 5/6 |
+| 2 | Buffer reuse | 584.42 → 574.57 | 116.30 → 124.51 | 75.23 → 75.45 | 7/12 |
+| 3 | Storage error handling | 546.17 → 534.43 | 134.40 → 141.94 | 75.19 → 75.36 | 10/12 |
+
+### Measurement and reproduction
+
+Timing begins immediately before `start` and ends when the receiver observes completion. The rate excludes the bytes already verified at the first successful observation. Final cache synchronization and file comparison occur outside the timed interval. Windows `PeakWorkingSetSize` was sampled at approximately 10 ms intervals over the life of the test process, including the seed, receiver, trackers, reference payload and final file read.
+
+The [sparse assembly test](../src/piece.rs) measures a different quantity. Receiving one aligned 16 KiB block at the end of a 64 MiB piece retains 16 KiB of payload capacity. The baseline allocated the full 64 MiB at the first block. This comparison excludes bookkeeping and allocator overhead. Completing a piece can temporarily require both a contiguous buffer and the remaining blocks.
+
+```sh
+git worktree add --detach ../TypeBit-e231d5e e231d5e
+python tests/loopback_comparison.py ../TypeBit-e231d5e --pairs 12
+cargo test --locked --no-default-features --lib sparse_tail_only_owns_one_wire_block
+cargo test --locked --features std --lib verified_page_survives_write_failure_and_is_reused_for_seeding
+```
+
+## Historical measurements
+
+The following sections describe earlier builds and network conditions. The client comparisons and public swarm observations were recorded separately from the December measurements.
 
 ```bash
 cargo bench --features std      # prints backend + MiB/s for every scale
 cargo test  --features std      # includes the SHA-NI vs scalar differential test
 ```
 
-## Time from tracker discovery to verified data
+## Time from tracker discovery to verified data, 2026-11-20
 
 Measured on Windows, Intel Core i7-11850H, Rust 1.99.1, release build, on 2026-11-20. The public-torrent fixture uses 32 MiB of deterministic content split into 128 pieces, one verification worker and IPv4 loopback. One tracker takes 750 ms to fail. The other advertises the same reachable TCP seed twice and reports `complete=100`. The seed's UDP port stays silent. The report must contain one tracker candidate, one accepted handshake and one seeder. Each run flushes the cache and compares the complete file byte for byte.
 
-| Time since task start | Earlier build, three runs | Current build, three runs |
+| Time since task start | Earlier build, three runs | November build, three runs |
 |---|---:|---:|
 | First candidate | 753–778 ms | 3.11–4.13 ms |
 | First accepted peer handshake | 1,520–1,549 ms | 255.59–258.60 ms |
@@ -20,7 +66,7 @@ Measured on Windows, Intel Core i7-11850H, Rust 1.99.1, release build, on 2026-1
 | All pieces verified | 2,025–2,057 ms | 576.67–622.27 ms |
 | Verified payload rate after first piece | 69.00–71.46 MiB/s | 102.00–120.04 MiB/s |
 
-The rate divides the remaining bytes by the time between the first observed verified pieces and completion. The three current rates were 115.85, 120.04 and 102.00 MiB/s. Cache flush and final comparison follow the timed interval. The earlier measurements used a locally saved build of the same fixture.
+The rate divides the remaining bytes by the time between the first observed verified pieces and completion. The November rates were 115.85, 120.04 and 102.00 MiB/s. Cache flush and final comparison follow the timed interval. The earlier measurements used a locally saved build of the same fixture.
 
 ```powershell
 1..3 | ForEach-Object { cargo test --release --locked --features std --lib tracker_to_verified_tcp_transfer -- --ignored --nocapture }
@@ -36,7 +82,7 @@ A local tracker returned two TypeBit TCP seed ports on the same private IPv4 add
 | qBittorrent 5.1.4 / libtorrent 2.0.11 | 1 each run | 4.056–4.069 s | 4.330–4.362 s | 7.34–7.39 MiB/s |
 | Transmission 4.0.6 (38c164933e) | 1 each run | 847–864 ms | 76.458–76.561 s | 0.42 MiB/s |
 
-The tracker timestamped the first announce and `event=completed`. The seeds timestamped peer handshakes. All nine destination files matched the source byte for byte. These intervals include client scheduling and completion reporting. Both seeds ran TypeBit, and both ports shared an IP, so the measurements describe this specific peer-selection and transfer workload. The smaller IPv4 loopback interoperability cases and client paths are documented in the [README](../README.md#client-interoperability).
+The tracker timestamped the first announce and `event=completed`. The seeds timestamped peer handshakes. All nine destination files matched the source byte for byte. These intervals include client scheduling and completion reporting. Both seeds ran TypeBit, and both ports shared an IP, so the measurements describe this specific peer-selection and transfer workload. The [interoperability instructions](wiki/Supported-Formats.md#reproduction) list the client paths and IPv4 loopback cases.
 
 The BitComet 2.23 installer was obtained from FileCroco. It was 38,008,856 bytes, had a valid Authenticode signature and matched the official SHA-256 `21ffa859f9f60592c82e94e4738bcbb255704678387c7b58c08503b92fa2386a`. [Official BitComet archive and checksums](https://www.bitcomet.com/en/archive)
 
@@ -49,7 +95,7 @@ With the same two passive seed ports used above, BitComet announced but neither 
 | 3 | 2 | 278.46 ms | 3.596 s | 8.90 MiB/s |
 
 ```powershell
-# Set TYPEBIT_QBITTORRENT and TYPEBIT_TRANSMISSION as in the README.
+# Set TYPEBIT_QBITTORRENT and TYPEBIT_TRANSMISSION as in Supported-Formats.md.
 $env:TYPEBIT_TEST_IPV4 = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4Address.IPAddress
 cargo test --release --locked --features std --test qbittorrent tracker_to_completed_comparison -- --ignored --nocapture
 $env:TYPEBIT_BITCOMET = 'C:\Program Files\BitComet\BitComet.exe'
@@ -94,7 +140,7 @@ A new run with the same four trackers removed the download cap and retained the 
 TypeBit's first candidate arrived at 0.518 s and its first verified piece at 3.211 s. It counted 152 tracker, 224 DHT and 18 PEX candidates. Tracker and DHT each supplied ten completed handshakes. The disk recheck matched 320 pieces totaling 83,886,080 bytes (80 MiB), or 7.46 Mbit/s over the window. The Debian HTTP tracker still failed twice. qBittorrent and Transmission each reported three working trackers. These runs preceded the addition of BEP-5 peer-wire `PORT` exchange in TypeBit.
 
 ```powershell
-# Set both client paths as in the README and use a single-file public v1 torrent.
+# Set both client paths as in Supported-Formats.md and use a single-file public v1 torrent.
 $env:TYPEBIT_PUBLIC_TORRENT = 'C:\Downloads\debian-13.7.0-amd64-netinst.iso.torrent'
 python tests/public_swarm.py
 python tests/public_swarm.py --tracker udp://tracker.opentrackr.org:1337/announce --tracker udp://open.stealth.si:80/announce --tracker udp://tracker.torrent.eu.org:451/announce
@@ -200,13 +246,11 @@ cargo test --locked --all-features --lib saturated_upload_rotates_between_ready_
 cargo test --locked --all-features --lib day_of_peer_churn_keeps_live_peer_and_cumulative_source_totals
 ```
 
-## SHA-1 (piece hashing: verification, seeding, recheck)
+## Historical SHA-1 microbenchmarks
 
-Measured on one machine — 16-core x86_64 with the Intel SHA extensions
-(`sha_ni`), WSL2, `--release`, best of 40 runs. The spread is load, not noise in
-the code: an idle machine reaches the upper end, a busy one the lower.
+These figures were recorded on one x86-64 machine with Intel SHA extensions (`sha_ni`), WSL2, `--release`, best of 40 runs.
 
-| Buffer | before (`HEAD`) | portable path now | engine path now (`sha-ni`) | speed-up |
+| Buffer | Earlier implementation | Portable path | SHA-NI path | SHA-NI speed-up |
 | --- | --- | --- | --- | --- |
 | 16 KiB block (BEP-52) | 288 MiB/s | 305-426 MiB/s | 1200-1621 MiB/s | **4.2-5.6×** |
 | 256 KiB piece | 320 MiB/s | 335-410 MiB/s | 1296-1506 MiB/s | **4.1-4.7×** |
@@ -214,15 +258,14 @@ the code: an idle machine reaches the upper end, a busy one the lower.
 | 4 MiB piece | 300 MiB/s | 334-402 MiB/s | 1418-1507 MiB/s | **4.7-5.0×** |
 | 64 MiB as 256 KiB pieces | 270 MiB/s | — | 856-1240 MiB/s | **3.2-4.6×** |
 
-Two independent changes:
+The benchmark covered two implementations.
 
 * **portable path** — the message schedule now lives in a rolling 16-word
   window instead of an 80-word array rebuilt per block, full blocks are
   compressed straight out of the caller's buffer (no 64-byte copy per block),
   the four 20-round phases are separate loops so the `f` function and the
   constant stay out of the inner loop, and finalisation compresses the padded
-  block once instead of calling `update` byte by byte. ~1.3× on every
-  architecture, including the ARM boards a NAS package ships to.
+  block once instead of calling `update` byte by byte.
 * **SHA-NI path** (`simd` feature, on by default) — four SHA-1 rounds per
   instruction plus the `sha1msg1`/`sha1msg2` schedule pipeline. Selected at
   runtime from CPUID and cached; every CPU without the instructions runs the
@@ -233,18 +276,4 @@ Two independent changes:
 `typebit::crypto::sha1_backend_name()` reports which path a process picked —
 `"sha-ni"` or `"scalar"` — so a NAS build can show it in its statistics.
 
-## Where this lands
-
-A recheck of a 64 GiB torrent is ~262 144 piece hashes: ~4 minutes on the old
-portable code, under a minute on the SHA-NI path — and the engine's verify
-pool spreads that over every core, so on a NAS the disk becomes the limit
-before the CPU does.
-
-## Honest gaps (next)
-
-* **SHA-256** (BitTorrent v2 / BEP-52 blocks, receipts) is still scalar; the
-  same SHA-NI machinery covers it (`sha256rnds2`/`sha256msg1`/`sha256msg2`).
-* **ARMv8 numbers**: the aarch64 path is validated for *correctness* under
-  QEMU against the scalar reference (with the extension enabled and disabled),
-  and selected at runtime there — but QEMU cannot show its speed, so no
-  aarch64 throughput number is claimed here until it runs on real hardware.
+`Engine::recheck` scans files synchronously with one piece buffer. Its elapsed time includes disk reads and file traversal. The table covers in-memory SHA-1 throughput only. The ARM64 checks under QEMU established correctness against the scalar reference. Throughput on physical ARM64 hardware remains unmeasured.

@@ -182,6 +182,19 @@ impl Bitfield {
         None
     }
 
+    /// First block absent from both maps, without constructing their union.
+    pub(crate) fn first_gap(a: Option<&Self>, b: Option<&Self>, count: u16) -> Option<u16> {
+        let word = |map: Option<&Self>, i| map.and_then(|m| m.words.get(i)).copied().unwrap_or(0);
+        for i in 0..usize::from(count).div_ceil(64) {
+            let free = !(word(a, i) | word(b, i));
+            if free != 0 {
+                let index = i * 64 + free.trailing_zeros() as usize;
+                return (index < usize::from(count)).then_some(index as u16);
+            }
+        }
+        None
+    }
+
     /// Network-format bitfield bytes (MSB first, padded with zeros).
     ///
     /// Word-level: the peer-wire order is MSB-first *within each byte*, and

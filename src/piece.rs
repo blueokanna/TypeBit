@@ -39,37 +39,27 @@ impl PieceBytes {
         if end <= start {
             return 0;
         }
-        let mut new_bytes = (end - start) as u64;
-        // Subtract bytes already covered by existing ranges (ranges are
-        // sorted and non-overlapping, so this is exact).
-        for &(rs, re) in &self.ranges {
-            if re <= start {
-                continue;
-            }
-            if rs >= end {
+        let first = self.ranges.partition_point(|&(_, e)| e < start);
+        let mut past = first;
+        let (mut lo, mut hi) = (start, end);
+        let mut covered = 0u32;
+        while let Some(&(s, e)) = self.ranges.get(past) {
+            if s > end {
                 break;
             }
-            let ov_s = core::cmp::max(start, rs);
-            let ov_e = core::cmp::min(end, re);
-            new_bytes = new_bytes.saturating_sub((ov_e - ov_s) as u64);
+            lo = lo.min(s);
+            hi = hi.max(e);
+            covered += e - s;
+            past += 1;
         }
-        if new_bytes == 0 {
-            return 0;
+        let new_bytes = u64::from(hi - lo - covered);
+        if past == first {
+            self.ranges.insert(first, (lo, hi));
+        } else {
+            self.ranges[first] = (lo, hi);
+            self.ranges.drain(first + 1..past);
         }
-        self.ranges.push((start, end));
-        self.ranges.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.ranges.len());
-        for (s, e) in self.ranges.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                if s <= last.1 {
-                    last.1 = core::cmp::max(last.1, e);
-                    continue;
-                }
-            }
-            merged.push((s, e));
-        }
-        self.ranges = merged;
-        self.total = self.total.saturating_add(new_bytes);
+        self.total += new_bytes;
         new_bytes
     }
 
@@ -80,15 +70,8 @@ impl PieceBytes {
 
     /// Whether the window `[start, end)` is fully covered by received bytes.
     pub fn covers(&self, start: u32, end: u32) -> bool {
-        for &(rs, re) in &self.ranges {
-            if rs <= start && re >= end {
-                return true;
-            }
-            if rs > start {
-                break;
-            }
-        }
-        false
+        let i = self.ranges.partition_point(|&(s, _)| s <= start);
+        i > 0 && self.ranges[i - 1].1 >= end
     }
 
     /// The sub-windows of `[start, end)` that are **not** yet covered.
@@ -98,16 +81,19 @@ impl PieceBytes {
     /// supplier).
     pub fn new_ranges(&self, start: u32, end: u32) -> Vec<(u32, u32)> {
         let mut out: Vec<(u32, u32)> = Vec::new();
+        self.for_missing(start, end, |s, e| out.push((s, e)));
+        out
+    }
+
+    fn for_missing(&self, start: u32, end: u32, mut visit: impl FnMut(u32, u32)) {
         let mut cur = start;
-        for &(rs, re) in &self.ranges {
-            if re <= cur {
-                continue;
-            }
+        let first = self.ranges.partition_point(|&(_, e)| e <= start);
+        for &(rs, re) in &self.ranges[first..] {
             if rs >= end {
                 break;
             }
             if rs > cur {
-                out.push((cur, core::cmp::min(rs, end)));
+                visit(cur, core::cmp::min(rs, end));
             }
             cur = core::cmp::max(cur, core::cmp::min(re, end));
             if cur >= end {
@@ -115,9 +101,69 @@ impl PieceBytes {
             }
         }
         if cur < end {
-            out.push((cur, end));
+            visit(cur, end);
         }
-        out
+    }
+}
+
+/// Keep only the blocks that have arrived. An isolated tail block must not
+/// allocate a complete (up to 64 MiB) piece. Aligned blocks move directly
+/// from the wire decoder. Partial replies never overwrite earlier bytes.
+#[derive(Default)]
+pub(crate) struct Assembly {
+    pub(crate) received: PieceBytes,
+    blocks: BTreeMap<u16, Vec<u8>>,
+}
+
+impl Assembly {
+    pub(crate) fn insert(&mut self, len: u32, start: u32, data: Vec<u8>) -> Result<u64> {
+        let end = start + data.len() as u32;
+        let index = (start / BLOCK_LEN) as u16;
+        // Bound bookkeeping even if a peer supplies alternating single bytes.
+        if self.received.ranges.len() >= usize::from(block_count_for(len)) + 64
+            && !self
+                .received
+                .ranges
+                .iter()
+                .any(|&(s, e)| s <= end && e >= start)
+        {
+            return Err(crate::Error::Protocol);
+        }
+        if start.is_multiple_of(BLOCK_LEN)
+            && end - start == BLOCK_LEN.min(len - start)
+            && !self.blocks.contains_key(&index)
+        {
+            self.blocks.insert(index, data);
+        } else {
+            self.received.for_missing(start, end, |mut pos, limit| {
+                while pos < limit {
+                    let base = pos / BLOCK_LEN * BLOCK_LEN;
+                    let block = self
+                        .blocks
+                        .entry((base / BLOCK_LEN) as u16)
+                        .or_insert_with(|| vec![0; BLOCK_LEN.min(len - base) as usize]);
+                    let next = limit.min(base + BLOCK_LEN);
+                    block[(pos - base) as usize..(next - base) as usize]
+                        .copy_from_slice(&data[(pos - start) as usize..(next - start) as usize]);
+                    pos = next;
+                }
+            });
+        }
+        Ok(self.received.add(start, end))
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> u64 {
+        self.blocks.values().map(|b| b.capacity() as u64).sum()
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        let mut blocks = self.blocks.into_values();
+        let mut data = blocks.next().unwrap_or_default();
+        data.reserve_exact(self.received.total() as usize - data.len());
+        for block in blocks {
+            data.extend_from_slice(&block);
+        }
+        data
     }
 }
 
@@ -178,14 +224,7 @@ impl PieceTracker {
         if piece >= self.piece_count {
             return 0;
         }
-        let len = if piece + 1 == self.piece_count && self.piece_length > 0 {
-            // caller must know the true last-piece size; we use piece_length
-            // as an upper bound — engines override via `set_last_piece_len`.
-            self.piece_length
-        } else {
-            self.piece_length
-        };
-        (len as u64).div_ceil(BLOCK_LEN as u64) as u16
+        block_count_for(self.piece_length)
     }
 
     /// Whether a piece is fully verified.
@@ -196,6 +235,10 @@ impl PieceTracker {
     /// Whether a piece is in-flight (blocks requested).
     pub fn is_in_flight(&self, piece: u32) -> bool {
         self.in_flight.get(piece)
+    }
+
+    pub(crate) fn active_count(&self) -> u32 {
+        self.in_flight.count()
     }
 
     /// Set in-flight flag.
@@ -240,6 +283,10 @@ impl PieceTracker {
             .get(&piece)
             .map(|b| b.get(block as u32))
             .unwrap_or(false)
+    }
+
+    pub(crate) fn first_requestable(&self, piece: u32, count: u16) -> Option<u16> {
+        Bitfield::first_gap(self.partial.get(&piece), self.requested.get(&piece), count)
     }
 
     /// Mark a block as requested (in-flight).
@@ -338,6 +385,9 @@ impl PieceTracker {
 
     /// Restore `have` from network bytes.
     pub fn set_have_from_bytes(&mut self, bytes: &[u8], count: u32) -> Result<()> {
+        if count != self.piece_count {
+            return Err(crate::Error::InvalidInput);
+        }
         let mut b = Bitfield::new(0);
         b.from_bytes(bytes, count)?;
         self.have = b;
@@ -365,19 +415,23 @@ impl PieceTracker {
 
     /// Restore from a snapshot.
     pub fn restore(&mut self, have: &[u8], partial: &[(u32, Vec<u8>)]) -> Result<()> {
-        self.have.from_bytes(have, self.piece_count)?;
-        self.partial.clear();
+        let mut verified = Bitfield::new(0);
+        verified.from_bytes(have, self.piece_count)?;
+        let mut restored = BTreeMap::new();
         for (p, bytes) in partial {
-            if *p >= self.piece_count {
-                continue;
+            if *p >= self.piece_count || verified.get(*p) || restored.contains_key(p) {
+                return Err(crate::Error::InvalidInput);
             }
             let total = self.block_count(*p);
             let mut b = Bitfield::new(0);
             b.from_bytes(bytes, total as u32)?;
-            self.partial.insert(*p, b);
+            restored.insert(*p, b);
         }
-        self.blocks_received_total =
-            self.partial.values().map(|b| b.count() as u64).sum::<u64>() * BLOCK_LEN as u64;
+        self.have = verified;
+        self.partial = restored;
+        self.requested.clear();
+        self.in_flight.clear_all();
+        self.blocks_received_total = self.partial.values().map(|b| b.count() as u64).sum();
         Ok(())
     }
 }
@@ -446,6 +500,64 @@ mod tests {
         t2.restore(&have, &partial).unwrap();
         assert_eq!(t.have_bitfield(), t2.have_bitfield());
         assert_eq!(t.blocks_received(2), t2.blocks_received(2));
+        assert_eq!(t.downloaded_bytes(), t2.downloaded_bytes());
+    }
+
+    #[test]
+    fn invalid_snapshot_preserves_existing_requests_and_progress() {
+        let mut t = PieceTracker::new(3, 2 * BLOCK_LEN);
+        t.mark_piece_have(1);
+        t.mark_block_received(2, 0, 2);
+        t.mark_block_requested(2, 1, 2);
+        let before = t.snapshot();
+        for partial in [
+            vec![(3, vec![0x80])],
+            vec![(0, vec![0x80])],
+            vec![(1, vec![0x80]), (1, vec![0x40])],
+            vec![(1, vec![0x81])],
+        ] {
+            assert!(t.restore(&[0x80], &partial).is_err());
+            assert_eq!(t.snapshot(), before);
+            assert_eq!(t.downloaded_bytes(), u64::from(BLOCK_LEN));
+            assert!(t.block_requested(2, 1));
+        }
+    }
+
+    #[test]
+    fn sparse_tail_only_owns_one_wire_block() {
+        let mut a = Assembly::default();
+        let len = 64 << 20;
+        let data = vec![9; BLOCK_LEN as usize];
+        a.insert(len, len - BLOCK_LEN, data).unwrap();
+        assert_eq!(a.buffered_bytes(), u64::from(BLOCK_LEN));
+    }
+
+    #[test]
+    fn sparse_overlap_keeps_first_supplier_and_short_tail() {
+        let mut a = Assembly::default();
+        let len = BLOCK_LEN * 2 + 7;
+        a.insert(len, len - 7, vec![3; 7]).unwrap();
+        a.insert(len, BLOCK_LEN - 4, vec![2; 8]).unwrap();
+        assert_eq!(
+            a.insert(len, 0, vec![1; BLOCK_LEN as usize]).unwrap(),
+            u64::from(BLOCK_LEN - 4)
+        );
+        assert_eq!(
+            a.insert(len, BLOCK_LEN, vec![5; BLOCK_LEN as usize])
+                .unwrap(),
+            u64::from(BLOCK_LEN - 4)
+        );
+        assert!(a.received.covers(0, len));
+        assert_eq!(
+            a.into_bytes(),
+            [
+                vec![1; BLOCK_LEN as usize - 4],
+                vec![2; 8],
+                vec![5; BLOCK_LEN as usize - 4],
+                vec![3; 7]
+            ]
+            .concat()
+        );
     }
 
     #[test]

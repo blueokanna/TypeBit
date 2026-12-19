@@ -94,7 +94,7 @@ pub struct UrlSource {
 /// A parsed download link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadLink {
-    /// BitTorrent magnet.
+    /// BitTorrent swarm selected by a magnet or TypeBit URI.
     BitTorrent(Magnet),
     /// Direct HTTP(S) or FTP file.
     Url(UrlSource),
@@ -140,30 +140,43 @@ impl DownloadLink {
 
 /// Parse a URI. Schemes without a transfer implementation return `NotSupported`.
 pub fn parse_link(uri: &str) -> Result<DownloadLink> {
-    parse_inner(uri, 0)
+    parse_inner(uri, 0).map(|(link, _)| link)
 }
 
-fn parse_inner(uri: &str, depth: usize) -> Result<DownloadLink> {
-    if uri.len() > 64 * 1024 {
+/// Retain the discovery policy of the innermost URI through legacy wrappers.
+pub(crate) fn torrent_link(uri: &str) -> Result<(Magnet, bool)> {
+    match parse_inner(uri, 0)? {
+        (DownloadLink::BitTorrent(m), native) => Ok((m, native)),
+        _ => Err(Error::NotSupported),
+    }
+}
+
+fn parse_inner(uri: &str, depth: usize) -> Result<(DownloadLink, bool)> {
+    if uri.len() > crate::magnet::MAX_URI_BYTES {
         return Err(Error::TooLarge);
     }
     if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(Error::InvalidInput);
     }
     let (scheme, rest) = uri.split_once(':').ok_or(Error::InvalidInput)?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme == "magnet" {
-        return Magnet::parse(uri).map(DownloadLink::BitTorrent);
+    if scheme.eq_ignore_ascii_case("magnet") || scheme.eq_ignore_ascii_case("typebit") {
+        return Magnet::parse_link(uri).map(|(m, native)| (DownloadLink::BitTorrent(m), native));
     }
+    let scheme = scheme.to_ascii_lowercase();
     let payload = rest.strip_prefix("//").ok_or(Error::InvalidInput)?;
     match scheme.as_str() {
-        "ipfs" | "ipns" => IpfsLink::parse(payload, scheme == "ipns").map(DownloadLink::Ipfs),
+        "ipfs" | "ipns" => {
+            IpfsLink::parse(payload, scheme == "ipns").map(|link| (DownloadLink::Ipfs(link), false))
+        }
         "http" | "https" | "ftp" => {
             validate_direct_url(uri)?;
-            Ok(DownloadLink::Url(UrlSource {
-                url: uri.to_string(),
-                expected: None,
-            }))
+            Ok((
+                DownloadLink::Url(UrlSource {
+                    url: uri.to_string(),
+                    expected: None,
+                }),
+                false,
+            ))
         }
         "thunder" | "qqdl" | "flashget" => {
             if depth >= 4 {
@@ -200,11 +213,14 @@ fn parse_inner(uri: &str, depth: usize) -> Result<DownloadLink> {
                 _ => text,
             };
             match parse_inner(inner, depth + 1)? {
-                DownloadLink::Url(u) => Ok(match scheme.as_str() {
-                    "thunder" => DownloadLink::Thunder(u),
-                    "qqdl" => DownloadLink::Qqdl(u),
-                    _ => DownloadLink::Flashget(u),
-                }),
+                (DownloadLink::Url(u), _) => Ok((
+                    match scheme.as_str() {
+                        "thunder" => DownloadLink::Thunder(u),
+                        "qqdl" => DownloadLink::Qqdl(u),
+                        _ => DownloadLink::Flashget(u),
+                    },
+                    false,
+                )),
                 other => Ok(other),
             }
         }
@@ -220,7 +236,7 @@ pub(crate) fn validate_direct_url(uri: &str) -> Result<()> {
     {
         return Err(Error::NotSupported);
     }
-    if uri.len() > 64 * 1024
+    if uri.len() > crate::magnet::MAX_URI_BYTES
         || uri
             .chars()
             .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
@@ -282,6 +298,56 @@ pub(crate) fn validate_direct_url(uri: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_links_round_trip_full_hashes_and_hints() {
+        for uri in [
+            format!("magnet:?xt=urn:btih:{}", "af".repeat(20)),
+            format!("magnet:?xt=urn:btmh:1220{}", "cd".repeat(32)),
+            format!("magnet:?xt=urn:btmh:1220{}&xt=urn:btih:{}&dn=资料%20A%26B&x.pe=[::1]:6881&tr=udp://test:1&tr=https://host/path&ws=https://test/x&as=http://test/y", "12".repeat(32), "ab".repeat(20)),
+        ] {
+            let m = Magnet::parse(&uri).unwrap();
+            let link = m.to_typebit_uri().unwrap();
+            assert!(link.starts_with(&m.info_hash.unwrap().to_typebit_uri()));
+            assert_eq!(parse_link(&link), Ok(DownloadLink::BitTorrent(m.clone())));
+            let wrapped = format!("thunder://{}", base64::encode(format!("AA{link}ZZ").as_bytes(), Variant::Standard));
+            assert_eq!(torrent_link(&wrapped), Ok((m, true)));
+        }
+    }
+
+    #[test]
+    fn native_links_reject_ambiguous_identities_and_malformed_hints() {
+        let id = "ab".repeat(20);
+        assert!(parse_link(&format!("TYPEBIT://{id}")).is_ok());
+        for tail in [
+            "/",
+            "#frag",
+            "@other",
+            "?xt=urn:btih:fake",
+            "?dn=%ff",
+            "?dn=%1",
+            "?dn=%00",
+            "?dn=a&dn=b",
+            "?x.pe=127.0.0.1:0",
+            "?tr=a%0d%0ab",
+            "?tr=udp://tracker.test:0",
+            "?tr=udp://:6881",
+            "?tr=ftp://tracker.test/a",
+            "?ws=file:///tmp/local",
+            "?as=https://",
+        ] {
+            assert!(
+                parse_link(&format!("typebit://{id}{tail}")).is_err(),
+                "{tail}"
+            );
+        }
+        assert_eq!(
+            parse_link(&format!("typebit://{id}?{}", "tr=a&".repeat(257))),
+            Err(Error::TooLarge)
+        );
+        for invalid in ["", "123", &"z".repeat(40), &"ab".repeat(33)] {
+            assert!(parse_link(&format!("typebit://{invalid}")).is_err());
+        }
+    }
     #[test]
     fn removed_sources_are_rejected_inside_wrappers() {
         for uri in [

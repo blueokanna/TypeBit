@@ -5,6 +5,7 @@
 # docs/wiki/ into it, and pushes.
 #
 # Requirements:
+#   - Python 3
 #   - GitHub CLI (`gh`) installed and authenticated: `gh auth login`
 #     (or set GH_TOKEN / GITHUB_TOKEN in the environment)
 #
@@ -34,25 +35,27 @@ if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     Write-Error "GitHub CLI 'gh' is required. Install it from https://cli.github.com and run: gh auth login"
 }
 
-$tmp = Join-Path $env:TEMP "typebit-wiki-sync"
-if (Test-Path $tmp) {
-    Remove-Item -Recurse -Force $tmp
-}
-Write-Host "Cloning wiki for $Target ..."
-gh repo clone "$Target.wiki" $tmp -- --quiet
-
-Write-Host "Mirroring docs/wiki -> wiki ..."
-# Remove everything except the wiki's .git directory.
-Get-ChildItem $tmp -Force | Where-Object { $_.Name -ne ".git" } | Remove-Item -Recurse -Force
-Copy-Item -Recurse -Force (Join-Path $PWD "docs\wiki\*") $tmp
-
-git -C $tmp add -A
-if (git -C $tmp diff --cached --quiet) {
-    Write-Host "No wiki changes."
-} else {
+$tmp = Join-Path $env:TEMP ([System.IO.Path]::GetRandomFileName())
+try {
+    gh repo clone "$Target.wiki" $tmp -- --quiet
+    if ($LASTEXITCODE) { throw "Wiki clone failed" }
+    git -C $tmp rm -r --quiet --ignore-unmatch '*.md'
+    if ($LASTEXITCODE) { throw "Could not remove old wiki pages" }
+    python (Join-Path $PSScriptRoot 'render-wiki.py') $Target $tmp
+    if ($LASTEXITCODE) { throw "Wiki rendering failed" }
+    git -C $tmp add -A
+    if ($LASTEXITCODE) { throw "Could not stage wiki pages" }
+    git -C $tmp diff --cached --quiet
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "No wiki changes."
+        return
+    }
+    if ($LASTEXITCODE -ne 1) { throw "Wiki comparison failed" }
     git -C $tmp commit -m "sync wiki from docs/wiki"
+    if ($LASTEXITCODE) { throw "Wiki commit failed" }
     git -C $tmp push
+    if ($LASTEXITCODE) { throw "Wiki push failed" }
     Write-Host "Wiki synced: https://github.com/$Target/wiki"
+} finally {
+    if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
 }
-
-Remove-Item -Recurse -Force $tmp

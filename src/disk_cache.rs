@@ -1,11 +1,13 @@
 //! Write-back disk cache: blocks are buffered and flushed in large,
-//! offset-ordered coalesced batches (fewer writes/seeks); a piece hits
-//! stable storage before it is verified. Read-through serves seeding reads.
+//! offset-ordered coalesced batches. The engine flushes each verified piece
+//! before announcing it. Read-through serves seeding reads.
 //!
 //! `no_std + alloc`, zero `unsafe`.
 
 use crate::error::{Error, Result};
 use crate::platform::{DiskId, Host};
+use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -28,6 +30,12 @@ pub struct CacheStats {
     pub read_hits: u64,
     /// Full-cache flushes triggered.
     pub evictions: u64,
+}
+
+#[derive(Debug)]
+struct CleanPage {
+    bytes: Box<[u8]>,
+    last_access: u64,
 }
 
 /// Write-back cache keyed by (disk handle, offset), plus a small bounded
@@ -56,7 +64,7 @@ pub struct DiskCache {
     /// Clean read-through LRU: (disk, offset) → (bytes, last access).
     /// Bounded by [`Self::CLEAN_BUDGET`]; entries are promoted from dirty on
     /// flush and populated on disk reads.
-    clean: BTreeMap<(DiskId, u64), (Vec<u8>, u64)>,
+    clean: BTreeMap<(DiskId, u64), CleanPage>,
     clean_used: u64,
     /// Monotonic LRU clock (tick counter, not wall time).
     lru_clock: u64,
@@ -190,6 +198,17 @@ impl DiskCache {
         offset: u64,
         data: &[u8],
     ) -> Result<()> {
+        self.write_page(host, disk, offset, Cow::Borrowed(data))
+    }
+
+    /// A verified piece wholly inside one file can move into the cache.
+    pub(crate) fn write_page<H: Host>(
+        &mut self,
+        host: &mut H,
+        disk: DiskId,
+        offset: u64,
+        data: Cow<'_, [u8]>,
+    ) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -198,7 +217,7 @@ impl DiskCache {
         if data.len() as u64 > self.budget {
             self.flush(host)?;
             self.invalidate_clean(disk, offset, end);
-            host.disk_write(disk, offset, data)?;
+            host.disk_write(disk, offset, &data)?;
             self.stats.write_ops += 1;
             self.stats.write_bytes += data.len() as u64;
             return Ok(());
@@ -218,18 +237,24 @@ impl DiskCache {
 
     /// Coalesce `data` at `offset` into the dirty map, merging with
     /// adjacent entries.
-    fn insert_coalesced(&mut self, disk: DiskId, offset: u64, end: u64, data: &[u8]) {
+    fn insert_coalesced(&mut self, disk: DiskId, offset: u64, end: u64, data: Cow<'_, [u8]>) {
         let base = self
             .dirty
             .range((disk, 0)..=(disk, offset))
             .next_back()
             .filter(|((_, start), bytes)| start + bytes.len() as u64 >= offset)
             .map_or(offset, |((_, start), _)| *start);
-        let mut merged = self.dirty.remove(&(disk, base)).unwrap_or_default();
-        let mut old_bytes = merged.len();
-        let write_end = (end - base) as usize;
-        merged.resize(merged.len().max(write_end), 0);
-        merged[(offset - base) as usize..write_end].copy_from_slice(data);
+        let mut old_bytes = 0;
+        let mut merged = if let Some(mut prior) = self.dirty.remove(&(disk, base)) {
+            old_bytes = prior.len();
+            let start = (offset - base) as usize;
+            let overlap = data.len().min(prior.len() - start);
+            prior[start..start + overlap].copy_from_slice(&data[..overlap]);
+            prior.extend_from_slice(&data[overlap..]);
+            prior
+        } else {
+            data.into_owned()
+        };
         while let Some((&key, _)) = self.dirty.range((disk, offset)..=(disk, end)).next() {
             let next = self.dirty.remove(&key).unwrap();
             old_bytes += next.len();
@@ -238,7 +263,7 @@ impl DiskCache {
         }
         if old_bytes > 0 {
             self.stats.ops_saved += 1;
-            self.stats.bytes_coalesced += data.len() as u64;
+            self.stats.bytes_coalesced += end - offset;
         }
         self.used = self.used - old_bytes as u64 + merged.len() as u64;
         self.dirty.insert((disk, base), merged);
@@ -275,10 +300,11 @@ impl DiskCache {
             // 2) clean read cache (upload read amplification)
             let clean_hit = self
                 .clean
-                .range(..=(disk, pos))
+                .range_mut(..=(disk, pos))
                 .next_back()
-                .filter(|((d, o), (v, _))| *d == disk && *o <= pos && pos < *o + v.len() as u64);
-            if let Some(((_, page_off), (page, _))) = clean_hit {
+                .filter(|((d, o), page)| *d == disk && pos < *o + page.bytes.len() as u64);
+            if let Some(((_, page_off), entry)) = clean_hit {
+                let page = &entry.bytes;
                 let in_page = (pos - page_off) as usize;
                 let take = core::cmp::min(len as usize, page.len() - in_page);
                 buf[got..got + take].copy_from_slice(&page[in_page..in_page + take]);
@@ -289,9 +315,7 @@ impl DiskCache {
                 // same page gets reused — cheap and keeps hot blocks hot)
                 if pos >= page_off + page.len() as u64 {
                     self.lru_clock = self.lru_clock.wrapping_add(1);
-                    if let Some((_, last)) = self.clean.get_mut(&(disk, *page_off)) {
-                        *last = self.lru_clock;
-                    }
+                    entry.last_access = self.lru_clock;
                 }
                 continue;
             }
@@ -311,7 +335,7 @@ impl DiskCache {
             }
             self.stats.read_ops += 1;
             self.stats.read_bytes += n as u64;
-            self.promote_clean(disk, pos, &buf[got..got + n]);
+            self.promote_clean(disk, pos, Cow::Borrowed(&buf[got..got + n]));
             got += n;
             pos += n as u64;
         }
@@ -321,7 +345,7 @@ impl DiskCache {
     /// Insert a clean page into the read cache, evicting LRU victims when
     /// over budget. Callers pass data that was just read from (or written
     /// to) disk so repeated upload reads stay in RAM.
-    fn promote_clean(&mut self, disk: DiskId, offset: u64, data: &[u8]) {
+    fn promote_clean(&mut self, disk: DiskId, offset: u64, data: Cow<'_, [u8]>) {
         if data.is_empty() || data.len() as u64 > Self::CLEAN_BUDGET {
             return;
         }
@@ -334,28 +358,33 @@ impl DiskCache {
             let victim = self
                 .clean
                 .iter()
-                .min_by_key(|(_, (_, last))| *last)
+                .min_by_key(|(_, page)| page.last_access)
                 .map(|(k, _)| *k);
             match victim {
                 Some(k) => {
-                    if let Some((v, _)) = self.clean.remove(&k) {
-                        self.clean_used -= v.len() as u64;
+                    if let Some(page) = self.clean.remove(&k) {
+                        self.clean_used -= page.bytes.len() as u64;
                     }
                 }
                 None => break,
             }
         }
         self.clean_used += data.len() as u64;
-        self.clean
-            .insert((disk, offset), (data.to_vec(), self.lru_clock));
+        self.clean.insert(
+            (disk, offset),
+            CleanPage {
+                bytes: data.into_owned().into_boxed_slice(),
+                last_access: self.lru_clock,
+            },
+        );
     }
 
     pub(crate) fn invalidate_clean(&mut self, disk: DiskId, start: u64, end: u64) {
-        while let Some((&key, (bytes, _))) = self.clean.range((disk, 0)..(disk, end)).next_back() {
-            if key.1 + bytes.len() as u64 <= start {
+        while let Some((&key, page)) = self.clean.range((disk, 0)..(disk, end)).next_back() {
+            if key.1 + page.bytes.len() as u64 <= start {
                 break;
             }
-            self.clean_used -= bytes.len() as u64;
+            self.clean_used -= page.bytes.len() as u64;
             self.clean.remove(&key);
         }
     }
@@ -412,7 +441,7 @@ impl DiskCache {
         self.used -= len as u64;
         self.stats.write_ops += 1;
         self.stats.write_bytes += len as u64;
-        self.promote_clean(key.0, key.1, &page);
+        self.promote_clean(key.0, key.1, Cow::Owned(page));
         Ok(len as u64)
     }
 }
@@ -428,6 +457,7 @@ pub(crate) mod tests {
     pub(crate) struct MemHost {
         files: BTreeMap<DiskId, Vec<u8>>,
         next_disk: DiskId,
+        pub(crate) fail_open: bool,
         pub(crate) fail_writes_to: Option<DiskId>,
         pub(crate) fail_sync: bool,
     }
@@ -437,6 +467,7 @@ pub(crate) mod tests {
             MemHost {
                 files: BTreeMap::new(),
                 next_disk: 1,
+                fail_open: false,
                 fail_writes_to: None,
                 fail_sync: false,
             }
@@ -478,6 +509,9 @@ pub(crate) mod tests {
             Err(E::WouldBlock)
         }
         fn disk_open(&mut self, _p: &str) -> Result<DiskId> {
+            if self.fail_open {
+                return Err(E::Io);
+            }
             let id = self.next_disk;
             self.next_disk += 1;
             self.files.insert(id, Vec::new());
@@ -522,6 +556,33 @@ pub(crate) mod tests {
 
     fn file_of(host: &MemHost, id: DiskId) -> Vec<u8> {
         host.data(id).to_vec()
+    }
+
+    #[test]
+    fn verified_page_survives_write_failure_and_is_reused_for_seeding() {
+        let mut host = MemHost::new();
+        let disk = host.disk_open("data").unwrap();
+        let mut cache = DiskCache::new(1 << 20);
+        let data = vec![7; 256 << 10];
+        let allocation = data.as_ptr();
+        cache
+            .write_page(&mut host, disk, 0, Cow::Owned(data))
+            .unwrap();
+        host.fail_writes_to = Some(disk);
+        assert_eq!(cache.flush_disk(&mut host, disk), Err(E::Io));
+        assert_eq!(cache.dirty_bytes(disk), 256 << 10);
+        assert_eq!(cache.clean_used(), 0);
+        host.fail_writes_to = None;
+        cache.flush_disk(&mut host, disk).unwrap();
+        assert_eq!(cache.used(), 0);
+        assert_eq!(cache.clean[&(disk, 0)].bytes.as_ptr(), allocation);
+        let mut block = [0; 16 << 10];
+        assert_eq!(
+            cache.read(&mut host, disk, 4096, &mut block),
+            Ok(block.len())
+        );
+        assert_eq!(block.as_slice(), &host.data(disk)[4096..4096 + block.len()]);
+        assert_eq!(cache.stats.read_ops, 0);
     }
 
     #[test]

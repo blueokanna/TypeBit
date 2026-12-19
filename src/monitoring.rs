@@ -25,6 +25,8 @@ pub enum DiscoverySource {
     Manual,
     /// Web seed (BEP-19).
     WebSeed,
+    /// Provider discovered on the TypeBit libp2p Kademlia network.
+    Libp2p,
 }
 
 impl DiscoverySource {
@@ -37,6 +39,7 @@ impl DiscoverySource {
             DiscoverySource::Lsd => "lsd",
             DiscoverySource::Manual => "manual",
             DiscoverySource::WebSeed => "webseed",
+            DiscoverySource::Libp2p => "libp2p",
         }
     }
 }
@@ -117,6 +120,9 @@ pub struct SwarmReport {
     /// Stats for LAN discovery.
     #[njson(default)]
     pub lsd: SourceStats,
+    /// Provider discovery over libp2p.
+    #[njson(default)]
+    pub libp2p: SourceStats,
     /// Absolute host timestamps of the first admitted candidate, accepted
     /// handshake and verified downloaded piece in this monitoring window.
     #[njson(default)]
@@ -196,7 +202,7 @@ pub struct SwarmMonitor {
     last_tick: u64,
     seeders: u32,
     leechers: u32,
-    sources: [SourceStats; 6],
+    sources: [SourceStats; 7],
     first_candidate_ms: Option<u64>,
     first_handshake_ms: Option<u64>,
     first_verified_ms: Option<u64>,
@@ -216,7 +222,7 @@ impl SwarmMonitor {
             last_tick: now_ms,
             seeders: 0,
             leechers: 0,
-            sources: [SourceStats::default(); 6],
+            sources: [SourceStats::default(); 7],
             first_candidate_ms: None,
             first_handshake_ms: None,
             first_verified_ms: None,
@@ -234,6 +240,7 @@ impl SwarmMonitor {
             DiscoverySource::Lsd => 3,
             DiscoverySource::Manual => 4,
             DiscoverySource::WebSeed => 5,
+            DiscoverySource::Libp2p => 6,
         }
     }
 
@@ -469,6 +476,7 @@ impl SwarmMonitor {
             dht: self.sources[1],
             pex: self.sources[2],
             lsd: self.sources[3],
+            libp2p: self.sources[6],
             manual: self.sources[4],
             webseed: self.sources[5],
             first_candidate_ms: self.first_candidate_ms,

@@ -61,6 +61,343 @@ fn receive(stream: &mut TcpStream) -> Message {
     Message::decode(bytes[0], &bytes[1..]).unwrap()
 }
 
+struct LocalSwarm {
+    seed: Engine<StdHost>,
+    receiver: Engine<StdHost>,
+    hash: crate::InfoHash,
+    payload: Vec<u8>,
+    temp: TestDir,
+}
+
+impl LocalSwarm {
+    fn new() -> Self {
+        let mut host = StdHost::new();
+        let addr = host.listen_tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let temp = TestDir::new(addr.port());
+        let dir = temp.0.join("seed");
+        std::fs::create_dir(&dir).unwrap();
+        let payload: Vec<_> = (0..196731).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("payload.bin"), &payload).unwrap();
+        let hashes: Vec<_> = payload.chunks(32768).flat_map(Sha1::digest).collect();
+        let info = dict(vec![
+            (b"name", bytes("payload.bin")),
+            (b"length", int(payload.len() as i64)),
+            (b"pieces", bytes(hashes)),
+            (b"piece length", int(32768)),
+        ]);
+        let mut cfg = EngineConfig {
+            listen_port: addr.port(),
+            dht_enabled: false,
+            lsd_enabled: false,
+            verify_workers: 1,
+            ..Default::default()
+        };
+        cfg.session.use_default_trackers = false;
+        cfg.session.leech.rechoke_interval_ms = 10;
+        let mut seed = Engine::new(host, cfg.clone());
+        let hash = seed
+            .add_torrent(
+                &encode_to_vec(&dict(vec![(b"info", info)])),
+                dir.to_str().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(seed.recheck(&hash).unwrap(), 7);
+        seed.start(&hash).unwrap();
+        cfg.listen_port = 0;
+        cfg.session.use_default_trackers = true;
+        let receiver = Engine::new(StdHost::new(), cfg);
+        Self {
+            seed,
+            receiver,
+            hash,
+            payload,
+            temp,
+        }
+    }
+
+    fn start(&mut self, hints: &str) {
+        let uri = self.seed.typebit_uri(&self.hash).unwrap() + hints;
+        assert_eq!(
+            self.receiver.add_link(&uri, self.temp.0.to_str().unwrap()),
+            Ok(self.hash)
+        );
+        assert!(self.receiver.trackers(&self.hash).unwrap().is_empty());
+        self.receiver.start(&self.hash).unwrap();
+    }
+
+    fn check(&mut self) {
+        self.receiver.flush_cache().unwrap();
+        assert_eq!(
+            std::fs::read(self.temp.0.join("payload.bin")).unwrap(),
+            self.payload
+        );
+        assert_eq!(self.receiver.recheck(&self.hash).unwrap(), 7);
+    }
+}
+
+#[test]
+fn webseed_recovers_a_bad_range_and_verifies_a_piece_larger_than_the_cache() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = TestDir::new(addr.port());
+    let pl = 2 << 20;
+    let payload: Vec<_> = (0..pl + 17).map(|i| (i % 251) as u8).collect();
+    let hashes: Vec<_> = payload.chunks(pl).flat_map(Sha1::digest).collect();
+    let info = encode_to_vec(&dict(vec![
+        (b"name", bytes("web.bin")),
+        (b"length", int(payload.len() as i64)),
+        (b"pieces", bytes(hashes)),
+        (b"piece length", int(pl as i64)),
+    ]));
+    let uri = format!(
+        "{}?ws=http://{addr}/web.bin",
+        crate::InfoHash::v1(Sha1::digest(&info)).to_typebit_uri()
+    );
+    let mut engine = Engine::new(
+        StdHost::new(),
+        EngineConfig {
+            cache_bytes: 1 << 20,
+            dht_enabled: false,
+            lsd_enabled: false,
+            listen_port: 0,
+            verify_workers: 1,
+            ..Default::default()
+        },
+    );
+    let hash = engine.add_link(&uri, temp.0.to_str().unwrap()).unwrap();
+    engine.install_metadata(&hash, &info).unwrap();
+    engine.start(&hash).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut seen = std::collections::BTreeSet::new();
+        for request in 0..=payload.len().div_ceil(BLOCK_LEN as usize) {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut range = None;
+            for line in BufReader::new(&socket).lines() {
+                let line = line.unwrap().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("range: bytes=") {
+                    let (a, b) = value.split_once('-').unwrap();
+                    range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                }
+            }
+            let (start, end) = range.unwrap();
+            let block = &payload[start..=end];
+            let reported = if request == 0 {
+                start + 1
+            } else {
+                assert!(seen.insert(start));
+                start
+            };
+            write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {reported}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len(), block.len()).unwrap();
+            socket.write_all(block).unwrap();
+        }
+        payload
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !engine.is_complete(&hash) {
+        assert!(
+            Instant::now() < deadline,
+            "web seed stalled at {} bytes",
+            engine.downloaded(&hash)
+        );
+        engine.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    engine.flush_cache().unwrap();
+    let expected = server.join().unwrap();
+    assert_eq!(std::fs::read(temp.0.join("web.bin")).unwrap(), expected);
+    assert_eq!(engine.stats().verification_bytes, 0);
+    assert_eq!(engine.stats().assembly_bytes, 0);
+}
+
+#[test]
+fn metadata_survives_a_blocked_output_path_and_download_resumes() {
+    use crate::session::SessionStatus;
+    let mut swarm = LocalSwarm::new();
+    let blocked = swarm.temp.0.join("payload.bin");
+    std::fs::create_dir(&blocked).unwrap();
+    swarm.start(&format!("?x.pe=127.0.0.1%3A{}", swarm.seed.cfg.listen_port));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut retried = false;
+    while !swarm.receiver.is_complete(&swarm.hash) {
+        assert!(Instant::now() < deadline, "storage recovery stalled");
+        swarm.seed.tick().unwrap();
+        if let Err(error) = swarm.receiver.tick() {
+            assert!(!retried);
+            assert_eq!(error, crate::Error::Io);
+            assert_eq!(
+                swarm.receiver.session_status(&swarm.hash),
+                Some(SessionStatus::Failed)
+            );
+            assert!(swarm.receiver.metainfo(&swarm.hash).is_some());
+            assert_eq!(swarm.receiver.stats().connected_peers, 0);
+            let events = swarm.receiver.take_events();
+            assert!(events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Error { code: 3, .. })));
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                EngineEvent::MetadataFailed { .. } | EngineEvent::PeerBanned { .. }
+            )));
+            std::fs::remove_dir(&blocked).unwrap();
+            swarm.receiver.start(&swarm.hash).unwrap();
+            retried = true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(retried);
+    swarm.check();
+}
+
+#[test]
+fn typebit_exact_peer_fetches_metadata_and_payload_after_resume() {
+    let mut swarm = LocalSwarm::new();
+    swarm.start(&format!("?x.pe=127.0.0.1%3A{}", swarm.seed.cfg.listen_port));
+    swarm.receiver.pause(&swarm.hash);
+    swarm.receiver.resume(&swarm.hash);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !swarm.receiver.is_complete(&swarm.hash) {
+        assert!(Instant::now() < deadline, "exact peer transfer stalled");
+        swarm.seed.tick().unwrap();
+        swarm.receiver.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    swarm.check();
+}
+
+#[cfg(feature = "libp2p")]
+#[test]
+fn libp2p_discovers_typebit_seed_without_trackers_or_bep5() {
+    use super::discovery::DiscoveryConfig;
+    use libp2p::multiaddr::Protocol;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut swarm = LocalSwarm::new();
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let mut proxied = Engine::new(
+                StdHost::new(),
+                EngineConfig {
+                    proxy: Some(Default::default()),
+                    verify_workers: 1,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                proxied.enable_libp2p(DiscoveryConfig::new(bind)),
+                Err(crate::Error::NotSupported)
+            );
+            assert!(proxied.libp2p().is_none());
+            let mut router = Engine::new(
+                StdHost::new(),
+                EngineConfig {
+                    listen_port: 0,
+                    dht_enabled: false,
+                    lsd_enabled: false,
+                    verify_workers: 1,
+                    ..Default::default()
+                },
+            );
+            router.enable_libp2p(DiscoveryConfig::new(bind)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let bootstrap = loop {
+                assert!(Instant::now() < deadline, "libp2p did not bind");
+                router.tick().unwrap();
+                let node = router.libp2p().unwrap();
+                let bound = node.listeners().find_map(|a| {
+                    a.iter().find_map(|p| match p {
+                        Protocol::Tcp(port) => Some(port),
+                        _ => None,
+                    })
+                });
+                if let Some(port) = bound {
+                    break (node.peer_id(), SocketAddr::new(bind.ip(), port));
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            };
+            let mut publisher = DiscoveryConfig::new(bind);
+            publisher.bootstrap.push(bootstrap);
+            swarm.seed.enable_libp2p(publisher).unwrap();
+            swarm.seed.track_libp2p(&swarm.hash).unwrap();
+            while router.libp2p().unwrap().provider_count() == 0 {
+                assert!(Instant::now() < deadline, "provider publication stalled");
+                router.tick().unwrap();
+                swarm.seed.tick().unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert_eq!(router.torrent_count(), 0);
+            assert!(swarm.seed.libp2p().unwrap().is_providing(&swarm.hash));
+            let mut config = DiscoveryConfig::new(bind);
+            config.bootstrap.push(bootstrap);
+            swarm.receiver.enable_libp2p(config).unwrap();
+            let info = encode_to_vec(&dict(vec![
+                (b"name", bytes("private.bin")),
+                (b"length", int(1)),
+                (b"pieces", bytes(Sha1::digest(&[7]).to_vec())),
+                (b"piece length", int(16384)),
+                (b"private", int(1)),
+            ]));
+            let private = crate::InfoHash::v1(Sha1::digest(&info));
+            swarm
+                .receiver
+                .add_link(&private.to_typebit_uri(), swarm.temp.0.to_str().unwrap())
+                .unwrap();
+            swarm.receiver.track_libp2p(&private).unwrap();
+            swarm.receiver.start(&private).unwrap();
+            swarm.receiver.tick().unwrap();
+            assert!(swarm.receiver.libp2p().unwrap().is_tracking(&private));
+            swarm.receiver.install_metadata(&private, &info).unwrap();
+            swarm.receiver.tick().unwrap();
+            assert!(!swarm.receiver.libp2p().unwrap().is_tracking(&private));
+            assert_eq!(
+                swarm.receiver.track_libp2p(&private),
+                Err(crate::Error::NotSupported)
+            );
+            swarm.receiver.remove_torrent(&private).unwrap();
+            swarm.start("");
+            swarm.receiver.track_libp2p(&swarm.hash).unwrap();
+            while !swarm.receiver.is_complete(&swarm.hash) {
+                assert!(
+                    Instant::now() < deadline,
+                    "discovery stalled: {:?}",
+                    swarm.receiver.swarm_report(&swarm.hash)
+                );
+                router.tick().unwrap();
+                swarm.seed.tick().unwrap();
+                swarm.receiver.tick().unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let report = swarm.receiver.swarm_report(&swarm.hash).unwrap();
+            assert_eq!(report.libp2p.discovered, 1);
+            assert_eq!(report.libp2p.connected, 1);
+            swarm.check();
+            swarm.seed.pause(&swarm.hash);
+            swarm.seed.tick().unwrap();
+            assert!(!swarm.seed.libp2p().unwrap().is_providing(&swarm.hash));
+            assert!(swarm.seed.libp2p().unwrap().is_tracking(&swarm.hash));
+            swarm.seed.resume(&swarm.hash);
+            swarm.seed.tick().unwrap();
+            assert!(swarm.seed.libp2p().unwrap().is_providing(&swarm.hash));
+            swarm.seed.remove_torrent(&swarm.hash).unwrap();
+            assert!(!swarm.seed.libp2p().unwrap().is_providing(&swarm.hash));
+            assert!(!swarm.seed.libp2p().unwrap().is_tracking(&swarm.hash));
+            swarm.receiver.untrack_libp2p(&swarm.hash);
+            assert!(!swarm.receiver.libp2p().unwrap().is_tracking(&swarm.hash));
+            swarm.receiver.disable_libp2p();
+            assert!(swarm.receiver.libp2p().is_none());
+        });
+}
+
 /// One reachable TCP seed, two identical compact endpoints, a slow failing
 /// tracker and a silent UDP endpoint. All traffic stays on IPv4 loopback.
 #[test]
@@ -498,6 +835,7 @@ fn magnet_uses_availability_received_before_metadata() {
                 ],
             );
             let mut local_id = None;
+            let mut metadata_requests = 0;
             loop {
                 match receive(&mut stream) {
                     Message::Extended { id: 0, payload } => {
@@ -512,6 +850,11 @@ fn magnet_uses_availability_received_before_metadata() {
                             MetadataMsg::parse(&payload).unwrap(),
                             MetadataMsg::Request { piece: 0 }
                         );
+                        metadata_requests += 1;
+                        let mut response = info.clone();
+                        if metadata_requests == 1 {
+                            response[0] ^= 1;
+                        }
                         stream
                             .write_all(
                                 &Message::Extended {
@@ -519,7 +862,7 @@ fn magnet_uses_availability_received_before_metadata() {
                                     payload: MetadataMsg::Data {
                                         piece: 0,
                                         total_size: info.len() as u32,
-                                        data: info.clone(),
+                                        data: response,
                                     }
                                     .encode(),
                                 }
@@ -545,7 +888,10 @@ fn magnet_uses_availability_received_before_metadata() {
                             )
                             .unwrap();
                     }
-                    Message::Have(0) => break,
+                    Message::Have(0) => {
+                        assert_eq!(metadata_requests, 2);
+                        break;
+                    }
                     _ => {}
                 }
             }

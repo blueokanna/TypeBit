@@ -1,17 +1,9 @@
 //! C ABI for the TypeBit engine — the language bridge.
 //!
-//! Exposes a minimal, allocation-clean C surface that Kotlin (JNI/Swift
-//! Interop), Swift (CInterop), C#, Go or any FFI-capable language can call:
-//!
-//! ```c
-//! typebit_engine_t* e = typebit_engine_new(&host_cbs, &host_ctx);
-//! typebit_engine_add_torrent(e, bytes, len, save_dir);
-//! typebit_engine_start(e, hash, hash_len);
-//! // ... pump on a timer:
-//! typebit_engine_tick(e);
-//! // drain events:
-//! typebit_engine_take_event(e, &out, out_cap);
-//! ```
+//! The engine copies the callback table at creation. Its context and code
+//! must remain valid until `typebit_engine_free`. Call from one thread at
+//! a time. All strings are NUL-terminated and all buffers must be valid for
+//! their stated lengths. A non-null output hash requires 32 writable bytes.
 
 #![allow(clippy::missing_safety_doc)]
 #![allow(missing_docs)]
@@ -45,9 +37,51 @@ pub struct TypeBitEngine {
 
 // ---------- host bridge ----------
 
-#[repr(C)]
-pub struct HostCbs {
-    pub ctx: *mut c_void,
+// C may supply null entries. Read an ABI-equivalent table of Option<fn>
+// before constructing any Rust value containing non-null function pointers.
+// Generate both layouts together so the Rust HostCbs API stays compatible.
+macro_rules! callbacks {
+    ($(pub $field:ident: $ty:ty,)*) => {
+        #[repr(C)]
+        pub struct HostCbs {
+            pub ctx: *mut c_void,
+            $(pub $field: $ty,)*
+            /// Optional in C. Return FFI_NOT_FOUND for an unresolved name.
+            pub resolve_host: ResolveHost,
+        }
+
+        #[repr(C)]
+        struct RawHostCbs {
+            ctx: *mut c_void,
+            $($field: Option<$ty>,)*
+            resolve_host: Option<ResolveHost>,
+        }
+
+        impl RawHostCbs {
+            fn checked(&self) -> Option<HostCbs> {
+                Some(HostCbs {
+                    ctx: self.ctx,
+                    $($field: self.$field?,)*
+                    resolve_host: self.resolve_host.unwrap_or(unresolved),
+                })
+            }
+        }
+    };
+}
+
+type ResolveHost = extern "C" fn(*mut c_void, *const c_char, u16, *mut u8, *mut u16) -> c_int;
+
+extern "C" fn unresolved(
+    _: *mut c_void,
+    _: *const c_char,
+    _: u16,
+    _: *mut u8,
+    _: *mut u16,
+) -> c_int {
+    FFI_NOT_FOUND
+}
+
+callbacks! {
     pub now_ms: extern "C" fn(*mut c_void) -> u64,
     pub fill_random: extern "C" fn(*mut c_void, *mut u8, usize),
     pub log: extern "C" fn(*mut c_void, c_int, *const c_char),
@@ -68,14 +102,6 @@ pub struct HostCbs {
     pub disk_prealloc: extern "C" fn(*mut c_void, u32, u64) -> c_int,
     pub disk_flush: extern "C" fn(*mut c_void, u32) -> c_int,
     pub disk_close: extern "C" fn(*mut c_void, u32),
-    /// Resolve a hostname to an IPv4 endpoint (used for the DHT bootstrap
-    /// routers, BEP-5). `host` is NUL-terminated. On success fill `out_ip`
-    /// (4 bytes, network order) and `*out_port`, then return `FFI_OK`;
-    /// return `FFI_NOT_FOUND` (or `FFI_ERR`) when the name cannot be
-    /// resolved. May be a null function pointer — the engine then treats
-    /// every hostname as unresolvable and the DHT stays dormant (HTTP and
-    /// UDP trackers are unaffected).
-    pub resolve_host: extern "C" fn(*mut c_void, *const c_char, u16, *mut u8, *mut u16) -> c_int,
 }
 
 /// Error codes returned across the FFI boundary.
@@ -84,23 +110,27 @@ pub const FFI_ERR: c_int = -1;
 pub const FFI_WOULD_BLOCK: c_int = -2;
 pub const FFI_NOT_FOUND: c_int = -3;
 pub const FFI_INVALID: c_int = -4;
+pub const FFI_BUFFER_TOO_SMALL: c_int = -5;
 
 struct HostBridge {
-    cbs: *const HostCbs,
+    cbs: HostCbs,
+}
+
+fn checked_count(rc: c_int, n: usize, capacity: usize) -> typebit_core::Result<usize> {
+    match rc {
+        FFI_OK if n <= capacity => Ok(n),
+        FFI_OK => Err(CoreError::TooLarge),
+        FFI_WOULD_BLOCK => Err(CoreError::WouldBlock),
+        _ => Err(CoreError::Io),
+    }
 }
 
 impl Host for HostBridge {
     fn now_ms(&self) -> u64 {
-        unsafe { (self.cbs.as_ref().unwrap().now_ms)(self.cbs.as_ref().unwrap().ctx) }
+        (self.cbs.now_ms)(self.cbs.ctx)
     }
     fn fill_random(&mut self, buf: &mut [u8]) {
-        unsafe {
-            (self.cbs.as_ref().unwrap().fill_random)(
-                self.cbs.as_ref().unwrap().ctx,
-                buf.as_mut_ptr(),
-                buf.len(),
-            )
-        }
+        (self.cbs.fill_random)(self.cbs.ctx, buf.as_mut_ptr(), buf.len())
     }
     fn log(&mut self, level: LogLevel, msg: &str) {
         let lvl = match level {
@@ -113,13 +143,7 @@ impl Host for HostBridge {
         let mut buf = Vec::with_capacity(msg.len() + 1);
         buf.extend_from_slice(msg.as_bytes());
         buf.push(0);
-        unsafe {
-            (self.cbs.as_ref().unwrap().log)(
-                self.cbs.as_ref().unwrap().ctx,
-                lvl,
-                buf.as_ptr() as *const c_char,
-            )
-        }
+        (self.cbs.log)(self.cbs.ctx, lvl, buf.as_ptr().cast())
     }
     fn http_get(
         &mut self,
@@ -131,45 +155,40 @@ impl Host for HostBridge {
         buf.extend_from_slice(url.as_bytes());
         buf.push(0);
         let mut n = 0usize;
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().http_get)(
-                self.cbs.as_ref().unwrap().ctx,
-                buf.as_ptr() as *const c_char,
-                timeout_ms,
-                out.as_mut_ptr(),
-                out.capacity(),
-                &mut n,
-            )
-        };
-        if rc != FFI_OK {
-            return Err(CoreError::Io);
-        }
-        unsafe { out.set_len(n) };
+        // The session hands us an empty Vec. Give the single-shot callback
+        // actual writable storage, bounded like the std tracker client.
+        const LIMIT: usize = crate::host_std::MAX_HTTP_BODY;
+        let start = out.len();
+        out.try_reserve_exact(LIMIT)
+            .map_err(|_| CoreError::TooLarge)?;
+        let rc = (self.cbs.http_get)(
+            self.cbs.ctx,
+            buf.as_ptr().cast(),
+            timeout_ms,
+            out.spare_capacity_mut().as_mut_ptr().cast(),
+            LIMIT,
+            &mut n,
+        );
+        let written = checked_count(rc, n, LIMIT)?;
+        // SAFETY: successful callbacks initialize the reported bytes. The
+        // count was checked against the reserved spare capacity above.
+        unsafe { out.set_len(start + written) };
         Ok(())
     }
     fn tcp_connect(&mut self, addr: &NetAddr) -> typebit_core::Result<ConnId> {
         let (ip, port) = match addr {
-            NetAddr::V4(ip, p) => (ip.to_vec(), *p),
+            NetAddr::V4(ip, p) => (ip, *p),
             NetAddr::V6(_, _) => return Err(CoreError::NotSupported),
         };
         let mut id = 0u32;
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().tcp_connect)(
-                self.cbs.as_ref().unwrap().ctx,
-                ip.as_ptr(),
-                port,
-                &mut id,
-            )
-        };
+        let rc = (self.cbs.tcp_connect)(self.cbs.ctx, ip.as_ptr(), port, &mut id);
         if rc != FFI_OK {
             return Err(CoreError::Io);
         }
         Ok(id)
     }
     fn tcp_connect_done(&mut self, id: ConnId) -> typebit_core::Result<()> {
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().tcp_connect_done)(self.cbs.as_ref().unwrap().ctx, id)
-        };
+        let rc = (self.cbs.tcp_connect_done)(self.cbs.ctx, id);
         match rc {
             FFI_OK => Ok(()),
             FFI_WOULD_BLOCK => Err(CoreError::WouldBlock),
@@ -178,47 +197,19 @@ impl Host for HostBridge {
     }
     fn tcp_send(&mut self, id: ConnId, data: &[u8]) -> typebit_core::Result<usize> {
         let mut n = 0usize;
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().tcp_send)(
-                self.cbs.as_ref().unwrap().ctx,
-                id,
-                data.as_ptr(),
-                data.len(),
-                &mut n,
-            )
-        };
-        // The callback's return code is the authoritative error signal: a
-        // failed send must not be reported as a success of 0 bytes (which
-        // the engine would interpret as "connection closed").
-        match rc {
-            FFI_OK => Ok(n),
-            FFI_WOULD_BLOCK => Err(CoreError::WouldBlock),
-            _ => Err(CoreError::Io),
-        }
+        let rc = (self.cbs.tcp_send)(self.cbs.ctx, id, data.as_ptr(), data.len(), &mut n);
+        checked_count(rc, n, data.len())
     }
     fn tcp_recv(&mut self, id: ConnId, buf: &mut [u8]) -> typebit_core::Result<usize> {
         let mut n = 0usize;
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().tcp_recv)(
-                self.cbs.as_ref().unwrap().ctx,
-                id,
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut n,
-            )
-        };
-        match rc {
-            FFI_OK => Ok(n),
-            FFI_WOULD_BLOCK => Err(CoreError::WouldBlock),
-            _ => Err(CoreError::Io),
-        }
+        let rc = (self.cbs.tcp_recv)(self.cbs.ctx, id, buf.as_mut_ptr(), buf.len(), &mut n);
+        checked_count(rc, n, buf.len())
     }
     fn tcp_close(&mut self, id: ConnId) {
-        unsafe { (self.cbs.as_ref().unwrap().tcp_close)(self.cbs.as_ref().unwrap().ctx, id) }
+        (self.cbs.tcp_close)(self.cbs.ctx, id)
     }
     fn udp_open(&mut self, port: u16) -> typebit_core::Result<()> {
-        let rc =
-            unsafe { (self.cbs.as_ref().unwrap().udp_open)(self.cbs.as_ref().unwrap().ctx, port) };
+        let rc = (self.cbs.udp_open)(self.cbs.ctx, port);
         if rc != FFI_OK {
             Err(CoreError::Io)
         } else {
@@ -226,22 +217,13 @@ impl Host for HostBridge {
         }
     }
     fn resolve_host(&self, host: &str, port: u16) -> Option<NetAddr> {
-        let cbs = unsafe { self.cbs.as_ref()? };
-        let cb = cbs.resolve_host;
-        // The resolver is an optional capability: a host that did not
-        // install one (null pointer) simply cannot resolve any hostname.
-        if (cb as usize) == 0 {
-            return None;
-        }
         let mut buf = Vec::with_capacity(host.len() + 1);
         buf.extend_from_slice(host.as_bytes());
         buf.push(0);
         let mut ip = [0u8; 4];
         let mut out_port = 0u16;
-        // `cb` is a safe `extern "C" fn`; only the raw-pointer deref above
-        // needs an unsafe block.
-        let rc = cb(
-            cbs.ctx,
+        let rc = (self.cbs.resolve_host)(
+            self.cbs.ctx,
             buf.as_ptr() as *const c_char,
             port,
             ip.as_mut_ptr(),
@@ -254,18 +236,10 @@ impl Host for HostBridge {
     }
     fn udp_send(&mut self, addr: &NetAddr, data: &[u8]) -> typebit_core::Result<()> {
         let (ip, port) = match addr {
-            NetAddr::V4(ip, p) => (ip.to_vec(), *p),
+            NetAddr::V4(ip, p) => (ip, *p),
             NetAddr::V6(_, _) => return Err(CoreError::NotSupported),
         };
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().udp_send)(
-                self.cbs.as_ref().unwrap().ctx,
-                ip.as_ptr(),
-                port,
-                data.as_ptr(),
-                data.len(),
-            )
-        };
+        let rc = (self.cbs.udp_send)(self.cbs.ctx, ip.as_ptr(), port, data.as_ptr(), data.len());
         if rc != FFI_OK {
             Err(CoreError::Io)
         } else {
@@ -273,35 +247,24 @@ impl Host for HostBridge {
         }
     }
     fn udp_recv(&mut self, buf: &mut [u8]) -> typebit_core::Result<(NetAddr, usize)> {
-        let mut ip = [0u8; 16];
+        let mut ip = [0u8; 4];
         let mut port = 0u16;
         let mut n = 0usize;
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().udp_recv)(
-                self.cbs.as_ref().unwrap().ctx,
-                buf.as_mut_ptr(),
-                buf.len(),
-                ip.as_mut_ptr(),
-                &mut port,
-                &mut n,
-            )
-        };
-        match rc {
-            FFI_OK => Ok((NetAddr::V4([ip[0], ip[1], ip[2], ip[3]], port), n)),
-            FFI_WOULD_BLOCK => Err(CoreError::WouldBlock),
-            _ => Err(CoreError::Io),
-        }
+        let rc = (self.cbs.udp_recv)(
+            self.cbs.ctx,
+            buf.as_mut_ptr(),
+            buf.len(),
+            ip.as_mut_ptr(),
+            &mut port,
+            &mut n,
+        );
+        Ok((NetAddr::V4(ip, port), checked_count(rc, n, buf.len())?))
     }
     fn disk_open(&mut self, path: &str) -> typebit_core::Result<DiskId> {
         let mut buf = Vec::with_capacity(path.len() + 1);
         buf.extend_from_slice(path.as_bytes());
         buf.push(0);
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().disk_open)(
-                self.cbs.as_ref().unwrap().ctx,
-                buf.as_ptr() as *const c_char,
-            )
-        };
+        let rc = (self.cbs.disk_open)(self.cbs.ctx, buf.as_ptr().cast());
         if rc < 0 {
             Err(CoreError::Io)
         } else {
@@ -315,32 +278,18 @@ impl Host for HostBridge {
         buf: &mut [u8],
     ) -> typebit_core::Result<usize> {
         let mut n = 0usize;
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().disk_read)(
-                self.cbs.as_ref().unwrap().ctx,
-                id,
-                offset,
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut n,
-            )
-        };
-        match rc {
-            FFI_OK => Ok(n),
-            FFI_WOULD_BLOCK => Err(CoreError::WouldBlock),
-            _ => Err(CoreError::Io),
-        }
+        let rc = (self.cbs.disk_read)(
+            self.cbs.ctx,
+            id,
+            offset,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut n,
+        );
+        checked_count(rc, n, buf.len())
     }
     fn disk_write(&mut self, id: DiskId, offset: u64, data: &[u8]) -> typebit_core::Result<()> {
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().disk_write)(
-                self.cbs.as_ref().unwrap().ctx,
-                id,
-                offset,
-                data.as_ptr(),
-                data.len(),
-            )
-        };
+        let rc = (self.cbs.disk_write)(self.cbs.ctx, id, offset, data.as_ptr(), data.len());
         if rc != FFI_OK {
             Err(CoreError::Io)
         } else {
@@ -348,9 +297,7 @@ impl Host for HostBridge {
         }
     }
     fn disk_prealloc(&mut self, id: DiskId, size: u64) -> typebit_core::Result<()> {
-        let rc = unsafe {
-            (self.cbs.as_ref().unwrap().disk_prealloc)(self.cbs.as_ref().unwrap().ctx, id, size)
-        };
+        let rc = (self.cbs.disk_prealloc)(self.cbs.ctx, id, size);
         if rc != FFI_OK {
             Err(CoreError::Io)
         } else {
@@ -358,8 +305,7 @@ impl Host for HostBridge {
         }
     }
     fn disk_flush(&mut self, id: DiskId) -> typebit_core::Result<()> {
-        let rc =
-            unsafe { (self.cbs.as_ref().unwrap().disk_flush)(self.cbs.as_ref().unwrap().ctx, id) };
+        let rc = (self.cbs.disk_flush)(self.cbs.ctx, id);
         if rc != FFI_OK {
             Err(CoreError::Io)
         } else {
@@ -367,43 +313,14 @@ impl Host for HostBridge {
         }
     }
     fn disk_close(&mut self, id: DiskId) {
-        unsafe { (self.cbs.as_ref().unwrap().disk_close)(self.cbs.as_ref().unwrap().ctx, id) }
+        (self.cbs.disk_close)(self.cbs.ctx, id)
     }
 }
 
 // ---------- C API ----------
 
-/// Validate a callback table: every **required** entry must be non-null.
-/// Dereferencing a null function pointer is UB; a half-initialized table is
-/// a host bug that must be rejected cleanly at creation rather than crash
-/// (or worse) on the first engine call. `resolve_host` is the one optional
-/// entry (null = the host cannot resolve DNS; DHT stays dormant).
-fn validate_cbs(cbs: &HostCbs) -> bool {
-    let required: [usize; 18] = [
-        cbs.now_ms as usize,
-        cbs.fill_random as usize,
-        cbs.log as usize,
-        cbs.http_get as usize,
-        cbs.tcp_connect as usize,
-        cbs.tcp_connect_done as usize,
-        cbs.tcp_send as usize,
-        cbs.tcp_recv as usize,
-        cbs.tcp_close as usize,
-        cbs.udp_open as usize,
-        cbs.udp_send as usize,
-        cbs.udp_recv as usize,
-        cbs.disk_open as usize,
-        cbs.disk_read as usize,
-        cbs.disk_write as usize,
-        cbs.disk_prealloc as usize,
-        cbs.disk_flush as usize,
-        cbs.disk_close as usize,
-    ];
-    required.iter().all(|p| *p != 0)
-}
-
 /// Create an engine. Returns a heap handle (free with `typebit_engine_free`).
-/// `cbs` must stay alive for the engine's lifetime.
+/// The callbacks and `ctx` must stay valid for the engine's lifetime.
 #[no_mangle]
 pub unsafe extern "C" fn typebit_engine_new(
     cbs: *const HostCbs,
@@ -411,14 +328,13 @@ pub unsafe extern "C" fn typebit_engine_new(
     cache_bytes: u64,
     dht_enabled: c_int,
 ) -> *mut TypeBitEngine {
-    if cbs.is_null() {
+    let Some(cbs) = cbs
+        .cast::<RawHostCbs>()
+        .as_ref()
+        .and_then(RawHostCbs::checked)
+    else {
         return core::ptr::null_mut();
-    }
-    // SAFETY: the pointer was checked non-null above; this only reads the
-    // table to validate it before any callback is invoked.
-    if !validate_cbs(unsafe { &*cbs }) {
-        return core::ptr::null_mut(); // host bug: incomplete callback table
-    }
+    };
     let cfg = EngineConfig {
         listen_port,
         cache_bytes,
@@ -451,7 +367,11 @@ pub unsafe extern "C" fn typebit_engine_add_torrent(
     out_hash: *mut u8,
     out_hash_len: *mut usize,
 ) -> c_int {
-    if e.is_null() || data.is_null() {
+    if e.is_null()
+        || data.is_null()
+        || len > isize::MAX as usize
+        || (!out_hash.is_null() && out_hash_len.is_null())
+    {
         return FFI_INVALID;
     }
     let engine = &mut (*e).engine;
@@ -470,7 +390,8 @@ pub unsafe extern "C" fn typebit_engine_add_torrent(
     }
 }
 
-/// Add a torrent from a magnet URI.
+/// Add a magnet or TypeBit URI. A non-null hash buffer must hold 32 bytes
+/// and be accompanied by a writable length pointer.
 #[no_mangle]
 pub unsafe extern "C" fn typebit_engine_add_magnet(
     e: *mut TypeBitEngine,
@@ -479,7 +400,7 @@ pub unsafe extern "C" fn typebit_engine_add_magnet(
     out_hash: *mut u8,
     out_hash_len: *mut usize,
 ) -> c_int {
-    if e.is_null() {
+    if e.is_null() || uri.is_null() || (!out_hash.is_null() && out_hash_len.is_null()) {
         return FFI_INVALID;
     }
     let engine = &mut (*e).engine;
@@ -505,13 +426,12 @@ pub unsafe extern "C" fn typebit_engine_start(
     hash: *const u8,
     hash_len: usize,
 ) -> c_int {
-    let engine = &mut (*e).engine;
-    match bytes_to_hash(hash, hash_len) {
-        Some(h) => match engine.start(&h) {
+    match (e.as_mut(), bytes_to_hash(hash, hash_len)) {
+        (Some(e), Some(h)) => match e.engine.start(&h) {
             Ok(()) => FFI_OK,
             Err(_) => FFI_ERR,
         },
-        None => FFI_INVALID,
+        _ => FFI_INVALID,
     }
 }
 
@@ -522,13 +442,12 @@ pub unsafe extern "C" fn typebit_engine_pause(
     hash: *const u8,
     hash_len: usize,
 ) -> c_int {
-    let engine = &mut (*e).engine;
-    match bytes_to_hash(hash, hash_len) {
-        Some(h) => {
-            engine.pause(&h);
+    match (e.as_mut(), bytes_to_hash(hash, hash_len)) {
+        (Some(e), Some(h)) => {
+            e.engine.pause(&h);
             FFI_OK
         }
-        None => FFI_INVALID,
+        _ => FFI_INVALID,
     }
 }
 
@@ -539,13 +458,16 @@ pub unsafe extern "C" fn typebit_engine_resume(
     hash: *const u8,
     hash_len: usize,
 ) -> c_int {
-    let engine = &mut (*e).engine;
-    match bytes_to_hash(hash, hash_len) {
-        Some(h) => {
-            engine.resume(&h);
-            FFI_OK
+    match (e.as_mut(), bytes_to_hash(hash, hash_len)) {
+        (Some(e), Some(h)) => {
+            e.engine.resume(&h);
+            match e.engine.session_status(&h) {
+                Some(crate::session::SessionStatus::Failed) => FFI_ERR,
+                Some(_) => FFI_OK,
+                None => FFI_NOT_FOUND,
+            }
         }
-        None => FFI_INVALID,
+        _ => FFI_INVALID,
     }
 }
 
@@ -556,13 +478,12 @@ pub unsafe extern "C" fn typebit_engine_remove(
     hash: *const u8,
     hash_len: usize,
 ) -> c_int {
-    let engine = &mut (*e).engine;
-    match bytes_to_hash(hash, hash_len) {
-        Some(h) => match engine.remove_torrent(&h) {
+    match (e.as_mut(), bytes_to_hash(hash, hash_len)) {
+        (Some(e), Some(h)) => match e.engine.remove_torrent(&h) {
             Ok(()) => FFI_OK,
             Err(_) => FFI_ERR,
         },
-        None => FFI_INVALID,
+        _ => FFI_INVALID,
     }
 }
 
@@ -574,28 +495,29 @@ pub unsafe extern "C" fn typebit_engine_progress(
     hash_len: usize,
     out: *mut f64,
 ) -> c_int {
-    let engine = &mut (*e).engine;
-    match bytes_to_hash(hash, hash_len) {
-        Some(h) => {
-            *out = engine.progress(&h);
+    match (e.as_mut(), bytes_to_hash(hash, hash_len), out.as_mut()) {
+        (Some(e), Some(h), Some(out)) => {
+            *out = e.engine.progress(&h);
             FFI_OK
         }
-        None => FFI_INVALID,
+        _ => FFI_INVALID,
     }
 }
 
 /// Advance the engine (call on a timer, e.g. every 100 ms).
 #[no_mangle]
 pub unsafe extern "C" fn typebit_engine_tick(e: *mut TypeBitEngine) -> c_int {
-    let engine = &mut (*e).engine;
-    match engine.tick() {
+    let Some(e) = e.as_mut() else {
+        return FFI_INVALID;
+    };
+    match e.engine.tick() {
         Ok(()) => FFI_OK,
         Err(_) => FFI_ERR,
     }
 }
 
-/// Drain one engine event. Returns 1 if an event was written, 0 if none.
-/// Event layout: [u8 kind, 32-byte infohash, u32 piece, u32 peers].
+/// Return the encoded length of one event, or zero if the queue is empty.
+/// `FFI_BUFFER_TOO_SMALL` leaves the event queued and `out` untouched.
 #[no_mangle]
 pub unsafe extern "C" fn typebit_engine_take_event(
     e: *mut TypeBitEngine,
@@ -612,12 +534,12 @@ pub unsafe extern "C" fn typebit_engine_take_event(
     if wrapper.pending_events.is_empty() {
         wrapper.pending_events.extend(wrapper.engine.take_events());
     }
-    let ev = match wrapper.pending_events.pop_front() {
+    let ev = match wrapper.pending_events.front() {
         Some(ev) => ev,
         None => return 0,
     };
     let mut buf: Vec<u8> = Vec::with_capacity(8 + 32 + 4 + 4);
-    match ev {
+    match *ev {
         EngineEvent::PeerConnected {
             info_hash, addr, ..
         } => {
@@ -698,9 +620,12 @@ pub unsafe extern "C" fn typebit_engine_take_event(
             buf.push(0);
         }
     }
-    let n = core::cmp::min(buf.len(), out_cap);
-    core::ptr::copy_nonoverlapping(buf.as_ptr(), out, n);
-    n as c_int
+    if buf.len() > out_cap {
+        return FFI_BUFFER_TOO_SMALL;
+    }
+    core::ptr::copy_nonoverlapping(buf.as_ptr(), out, buf.len());
+    wrapper.pending_events.pop_front();
+    buf.len() as c_int
 }
 
 // ---------- helpers ----------
@@ -709,30 +634,18 @@ unsafe fn cstr_to_string(p: *const c_char) -> String {
     if p.is_null() {
         return String::new();
     }
-    let mut len = 0usize;
-    while *p.add(len) != 0 {
-        len += 1;
-    }
-    let slice = core::slice::from_raw_parts(p as *const u8, len);
-    String::from_utf8_lossy(slice).into_owned()
+    core::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
 }
 
-fn bytes_to_hash(p: *const u8, len: usize) -> Option<typebit_core::InfoHash> {
-    if p.is_null() {
+unsafe fn bytes_to_hash(p: *const u8, len: usize) -> Option<typebit_core::InfoHash> {
+    if p.is_null() || !matches!(len, 20 | 32) {
         return None;
     }
-    let slice = unsafe { core::slice::from_raw_parts(p, len) };
-    if len == 20 {
-        let mut h = [0u8; 20];
-        h.copy_from_slice(slice);
-        Some(typebit_core::InfoHash::v1(h))
-    } else if len == 32 {
-        let mut h = [0u8; 32];
-        h.copy_from_slice(slice);
-        Some(typebit_core::InfoHash::v2(h))
+    Some(if len == 20 {
+        typebit_core::InfoHash::v1(p.cast::<[u8; 20]>().read())
     } else {
-        None
-    }
+        typebit_core::InfoHash::v2(p.cast::<[u8; 32]>().read())
+    })
 }
 
 // Re-exports so bindgen/headers can find types.
@@ -899,7 +812,7 @@ mod tests {
             resolved: None,
         };
         let cbs = make_cbs(&mut ctx as *mut Ctx as *mut c_void);
-        let bridge = HostBridge { cbs: &cbs };
+        let bridge = HostBridge { cbs };
         let got = bridge.resolve_host("router.bittorrent.com", 6881);
         assert_eq!(got, Some(NetAddr::V4([203, 0, 113, 7], 6881)));
         assert_eq!(
@@ -909,18 +822,119 @@ mod tests {
     }
 
     #[test]
-    #[allow(invalid_value, clippy::transmute_null_to_fn)] // intentionally building a null fn pointer
     fn host_bridge_resolve_host_null_returns_none() {
         let mut ctx = Ctx {
             now: 0,
             resolved: None,
         };
-        let mut cbs = make_cbs(&mut ctx as *mut Ctx as *mut c_void);
-        // A host that did not install a resolver (null fn pointer).
-        type Resolve = extern "C" fn(*mut c_void, *const c_char, u16, *mut u8, *mut u16) -> c_int;
-        cbs.resolve_host = unsafe { core::mem::transmute::<usize, Resolve>(0usize) };
-        let bridge = HostBridge { cbs: &cbs };
+        let cbs = make_cbs(&mut ctx as *mut Ctx as *mut c_void);
+        let mut raw = unsafe { (&raw const cbs).cast::<RawHostCbs>().read() };
+        raw.resolve_host = None;
+        let bridge = HostBridge {
+            cbs: raw.checked().unwrap(),
+        };
         assert_eq!(bridge.resolve_host("router.bittorrent.com", 6881), None);
+    }
+
+    #[test]
+    fn http_callback_has_space_and_rejects_overreported_lengths() {
+        extern "C" fn respond(
+            _: *mut c_void,
+            _: *const c_char,
+            timeout: u64,
+            out: *mut u8,
+            cap: usize,
+            n: *mut usize,
+        ) -> c_int {
+            if cap < 2 {
+                return FFI_ERR;
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(b"de".as_ptr(), out, 2);
+                *n = if timeout == 0 { cap + 1 } else { 2 };
+            }
+            FFI_OK
+        }
+        let mut cbs = make_cbs(core::ptr::null_mut());
+        cbs.http_get = respond;
+        let mut bridge = HostBridge { cbs };
+        let mut out = Vec::new();
+        bridge
+            .http_get("http://tracker.test", 100, &mut out)
+            .unwrap();
+        assert_eq!(out, b"de");
+        assert_eq!(
+            bridge.http_get("http://tracker.test", 0, &mut out),
+            Err(CoreError::TooLarge)
+        );
+        assert_eq!(out, b"de");
+    }
+
+    #[test]
+    fn ffi_native_link_requires_a_length_for_hash_output() {
+        let mut ctx = Ctx {
+            now: 0,
+            resolved: None,
+        };
+        let cbs = make_cbs(&mut ctx as *mut Ctx as *mut c_void);
+        let uri = c"typebit://abababababababababababababababababababababababababababababababab";
+        let mut hash = [0; 32];
+        let mut n = 0;
+        unsafe {
+            let e = typebit_engine_new(&cbs, 0, 1 << 20, 0);
+            assert!(!e.is_null());
+            let add =
+                |out, len| typebit_engine_add_magnet(e, uri.as_ptr(), core::ptr::null(), out, len);
+            assert_eq!(add(hash.as_mut_ptr(), core::ptr::null_mut()), FFI_INVALID);
+            assert_eq!(add(hash.as_mut_ptr(), &mut n), FFI_OK);
+            assert_eq!((hash, n), ([0xab; 32], 32));
+            assert_eq!(
+                typebit_engine_progress(e, hash.as_ptr(), n, core::ptr::null_mut()),
+                FFI_INVALID
+            );
+            assert_eq!(
+                typebit_engine_remove(e, hash.as_ptr(), usize::MAX),
+                FFI_INVALID
+            );
+            assert_eq!(typebit_engine_remove(e, hash.as_ptr(), n), FFI_OK);
+            typebit_engine_free(e);
+        }
+    }
+
+    #[test]
+    fn resume_propagates_a_failed_file_open() {
+        let mut ctx = Ctx {
+            now: 1,
+            resolved: None,
+        };
+        let cbs = make_cbs((&raw mut ctx).cast());
+        let data =
+            b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+        let mut hash = [0; 32];
+        let mut len = 0;
+        unsafe {
+            let e = typebit_engine_new(&cbs, 0, 1 << 20, 0);
+            assert!(!e.is_null());
+            assert_eq!(
+                typebit_engine_add_torrent(
+                    e,
+                    data.as_ptr(),
+                    data.len(),
+                    c".".as_ptr(),
+                    hash.as_mut_ptr(),
+                    &mut len
+                ),
+                FFI_OK
+            );
+            assert_eq!(typebit_engine_pause(e, hash.as_ptr(), len), FFI_OK);
+            assert_eq!(typebit_engine_resume(e, hash.as_ptr(), len), FFI_ERR);
+            let mut event = [0; 128];
+            assert!(typebit_engine_take_event(e, event.as_mut_ptr(), event.len()) > 2);
+            assert_eq!(&event[..2], &[11, 3]);
+            assert_eq!(typebit_engine_remove(e, hash.as_ptr(), len), FFI_OK);
+            assert_eq!(typebit_engine_resume(e, hash.as_ptr(), len), FFI_NOT_FOUND);
+            typebit_engine_free(e);
+        }
     }
 
     #[test]
@@ -941,10 +955,15 @@ mod tests {
         }
 
         let mut buf = [0u8; 128];
+        assert_eq!(
+            unsafe { typebit_engine_take_event(engine, buf.as_mut_ptr(), 4) },
+            FFI_BUFFER_TOO_SMALL
+        );
+        assert_eq!(buf[0], 0);
         // Regression: `take_events().into_iter().next()` used to drop every
         // event except the first, so the second and third calls returned 0.
         let n1 = unsafe { typebit_engine_take_event(engine, buf.as_mut_ptr(), buf.len()) };
-        assert!(n1 > 0, "first event lost");
+        assert_eq!(n1, 5);
         assert_eq!(buf[0], 8, "first event must be DhtNodeCount");
         let n2 = unsafe { typebit_engine_take_event(engine, buf.as_mut_ptr(), buf.len()) };
         assert!(n2 > 0, "second event dropped by the queue bug");
@@ -959,18 +978,15 @@ mod tests {
     }
 
     #[test]
-    #[allow(invalid_value, clippy::transmute_null_to_fn)] // null fn pointer on purpose
     fn engine_new_rejects_incomplete_callback_table() {
         let mut ctx = Ctx {
             now: 0,
             resolved: None,
         };
-        let mut cbs = make_cbs(&mut ctx as *mut Ctx as *mut c_void);
-        // A host bug: one required callback left null. Dereferencing it
-        // later would be UB — creation must reject the table cleanly.
-        type UdpOpen = extern "C" fn(*mut c_void, u16) -> c_int;
-        cbs.udp_open = unsafe { core::mem::transmute::<usize, UdpOpen>(0usize) };
-        let e = unsafe { typebit_engine_new(&cbs, 6881, 1 << 20, 0) };
+        let cbs = make_cbs(&mut ctx as *mut Ctx as *mut c_void);
+        let mut raw = unsafe { (&raw const cbs).cast::<RawHostCbs>().read() };
+        raw.udp_open = None;
+        let e = unsafe { typebit_engine_new((&raw const raw).cast(), 6881, 1 << 20, 0) };
         assert!(e.is_null(), "incomplete callback table must be rejected");
     }
 }

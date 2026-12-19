@@ -1,7 +1,7 @@
 //! `no_std + alloc` download-engine core: **BitTorrent v1/v2** (peer wire,
 //! DHT, PEX, LSD, uTP, web seeds, UDP/HTTP trackers, magnet, SOCKS5) — plus
 //! provable download receipts, a utility scheduler and a disk cache.
-//! [`links::parse_link`] accepts magnets, IPFS/IPNS paths and direct HTTP(S)/FTP
+//! [`links::parse_link`] accepts `typebit://` links, magnets, IPFS/IPNS paths and direct HTTP(S)/FTP
 //! sources, including Thunder, QQDL and FlashGet wrappers. `std` hosts can
 //! stream direct files with curl and use a local Kubo node for UnixFS and DHT
 //! provider routing. BitTorrent transport is injected via [`platform::Host`].

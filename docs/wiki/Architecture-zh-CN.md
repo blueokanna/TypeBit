@@ -1,8 +1,6 @@
 # 架构
 
-TypeBit 是**单一 `no_std` crate**,依赖方向只有一条:**引擎向
-[`Host`](https://docs.rs/typebit/latest/typebit/trait.Host.html) 要一切 OS
-原语,没有任何东西回头依赖引擎**。
+TypeBit 的 `no_std + alloc` 核心通过 [`Host`](../../src/platform.rs) 获取 BitTorrent 网络与存储服务、时间和随机数。启用 `std` 后，引擎可以在后台校验分片。可选的 libp2p 发现网络使用独立的套接字、节点身份和 Tokio 运行时句柄。
 
 ## 分层
 
@@ -15,31 +13,30 @@ TypeBit 是**单一 `no_std` crate**,依赖方向只有一条:**引擎向
 │  typebit::Engine                                          │
 │   ├─ TorrentSession × N   （单 torrent 状态机）           │
 │   ├─ Dht                  （Kademlia：表、KRPC、查找）     │
+│   ├─ Discovery            （可选的 libp2p 发现网络）       │
 │   ├─ DiskCache            （写回 + 读穿 LRU）             │
 │   ├─ UtpManager           （BEP-29 传输）                 │
 │   ├─ PortMapManager       （NAT-PMP / UPnP IGD）          │
 │   ├─ LsdScheduler         （BEP-14 组播公告）             │
 │   └─ VerifyPool           （多核片哈希）                   │
 └───────────────────────────┬──────────────────────────────┘
-                            │ 每个原语，非阻塞
+                            │ BitTorrent 网络和存储
 ┌───────────────────────────▼──────────────────────────────┐
-│  typebit::Host  ◄── 你来实现这一层（或直接用 StdHost）    │
+│  typebit::Host  ◄── 应用提供的适配器或 StdHost           │
 │   socket · 文件 · 时钟 · 随机数 · DNS · HTTP              │
 └──────────────────────────────────────────────────────────┘
 ```
 
-引擎从不碰操作系统。`Host` 提供约 18 个原语；引擎在**单线程**里驱动几百
-个 peer,所以这些方法**绝不能阻塞**(`tcp_recv`/`udp_recv` 空闲时返回
-`Err(Error::WouldBlock)`)。
+引擎在同一线程轮询多个节点。套接字未就绪时，`tcp_recv`、`udp_recv` 等回调应返回 `Err(Error::WouldBlock)`。
 
-## 模块地图
+## 模块职责
 
 ```
 src/
-  platform.rs   Host trait + NetAddr/ConnId/DiskId —— 唯一的缝
-  engine.rs     Engine：拥有会话、DHT、缓存、uTP、端口映射、LSD、池
-  session.rs    TorrentSession：单 torrent 状态机（peer/片/tracker/
-                web seed/元数据抓取/unchoke 轮）
+  platform.rs   Host 接口和 NetAddr、ConnId、DiskId 类型
+  engine.rs     Engine 管理会话、DHT、缓存、µTP、端口映射、LSD 和校验池
+  engine/discovery.rs   [libp2p] 内容提供者的注册与查询
+  session.rs    TorrentSession 管理单个任务的节点、分片、Tracker、Web Seed 和元数据
   wire.rs       peer-wire 编解码（BEP-6/9/10/11），有界帧
   metainfo.rs   v1/v2/hybrid torrent 解析 + 逐片布局/校验
   dht.rs        Kademlia 路由表 + KRPC + 查找 + peer 存储
@@ -48,10 +45,10 @@ src/
   lsd.rs        BEP-14 本地 peer 发现
   pex.rs        BEP-11 peer 交换
   utp.rs        BEP-29 uTP（LEDBAT）
-  leech.rs      反吸血：互惠评分、坏块问责、声誉库、封禁。只依赖 platform
+  leech.rs      节点评分、损坏分片归因、信誉记录和封禁
   ratelimit.rs  令牌桶限速
   scheduler.rs  效用驱动片调度
-  picker.rs     无状态片/块选择（消费 scheduler 效用）
+  picker.rs     根据调度评分选择分片和分块
   piece.rs      单片块追踪（in-flight/partial/have）
   disk_cache.rs 合并写回缓存 + 读穿 LRU
   verify.rs     纯 verify_piece + 可选线程池
@@ -62,39 +59,32 @@ src/
   monitoring.rs swarm 可恢复性估计
   links.rs      下载链接解析和直链文件哈希
   transfer.rs   本机 Kubo 和 curl 传输适配器
-  magnet.rs     磁力 URI（BEP-9/53）
+  magnet.rs     TypeBit 链接和磁力链接的解析与生成
   bencode.rs    无依赖 bencode 编解码，带深度/大小限制
   crypto/       SHA-1/256/512、Ed25519、ChaCha20、MD4、base58/32/64、CSPRNG
   host_std.rs   [std] OS 后端 Host
+  host_std/ranges.rs   [std] Web Seed 的有界 HTTP 范围请求线程池
   ffi.rs        [ffi] extern "C" 桥
 ```
 
-## tick 流水线
+## 事件循环
 
-每次 `Engine::tick()` 按顺序执行：
+应用调用 `Engine::tick()` 推进任务，通过 `take_events()` 读取事件。
 
-1. **定时器**——有界刷缓存、刷新 DHT 桶、表太小则重引导、按节奏重公告。
-2. **TCP 泵**——推进非阻塞 connect（`tcp_connect_done`）、完成 SOCKS5 握手、
-   喂 peer socket、经全局 + 单会话令牌桶排空发送缓冲。
-3. **UDP 泵**——每 tick 一个数据报预算：路由 DHT KRPC、UDP tracker 响应、
-   LSD 公告、NAT-PMP/SSDP、uTP 包。
-4. **会话**——向 tracker 公告（HTTP 同步 / UDP 异步）、驱动元数据抓取、
-   跑 unchoke 轮、下发片请求、排空 web seed 块抓取。
-5. **校验**——把组好的片交给线程池（或内联校验）、排空结果、完成或追责。
-6. **事件**——追加到 `events` 队列供 `take_events()`。
+1. 轮询可选的 libp2p 网络，接受 TCP 入站连接，清理失效连接。
+2. 更新端口映射和限速额度，处理 UDP 数据报、µTP 连接、TCP 节点和 SOCKS5 握手，维护 BEP-5 路由表。
+3. 把 HTTP 结果交给所属会话。轮换调度起点，连接候选节点，发出元数据、分块和 Web Seed 请求，发送待处理的对端消息。
+4. 领取各任务本次运行的校验结果，将新组装的分片交给有容量限制的校验池。`no_std` 构建或校验池拒绝任务时，改在当前线程校验。
+5. 定期刷新磁盘缓存，在局域网公告符合条件的种子，报告 DHT 节点数。
 
-每 tick 处处有界（数据报预算、刷缓存预算、请求管线），所以一个慢 peer
-或一个恶意 LAN 永远冻结不了事件循环。
+`StdHost` 在后台执行 Tracker 请求、Web Seed 范围请求和 DNS 查询。同步宿主回调、磁盘操作和当前线程上的校验可能延长单次调用时间。队列和内存预算详见[资源限制](../../README.zh-CN.md#资源限制)。
 
-## 关键设计决策
+## 分片生命周期
 
-- **一条代码路径，两种执行策略**——片校验是纯函数；`VerifyPool`（std 下
-  线程）与内联（no_std）共用它，结果逐位一致。
-- **令牌桶卡在咽喉点**——全局限速在字节真正流动的地方强制执行（peer
-  发送循环、请求下发），不是单独的记账通道。
-- **UDP 可选、绝不致命**——`udp_open` 失败 `start()` 照样成功；DHT/UDP
-  tracker 降级并发出 `EngineEvent::Error { code: 0 }`。
-- **反吸血行为优先**——客户端指纹只是*软*信号；封禁和断开只来自实测
-  恶行。`leech` 只依赖 `platform`，可独立单测。
-- **picker 无状态**——所需一切全部传入（scheduler 效用、可用性、peer
-  位域、优先级、endgame 标志），调度逻辑极易测试。
+`Picker` 根据文件优先级、分片可用性、调度评分和对端位图选择分片。全局与会话级令牌桶分别限制请求和发送流量。宿主接受 Web Seed 请求后，调度器才扣减下载额度。
+
+`Assembly` 按索引保存对端发来的块，记录实际收到的字节范围。重复数据无法覆盖已接收的字节。全部范围到齐后，会话将连续缓冲区交给 `verify_piece`，在当前线程或 `VerifyPool` 中校验。每次运行使用独立标识，暂停或删除任务后，旧校验结果随即失效。
+
+会话在写入已校验分片后才发送 `Have`。完整落在一个文件中的分片可将缓冲区移交给写缓存，写入后由读缓存继续使用。跨文件的 v1 分片按文件分别写入。写入失败时，会话进入失败状态，不发送 `Have`。持久化快照前调用 `flush_cache`，将文件同步到存储设备。
+
+`udp_open` 失败时，引擎发出错误码为 0 的 `EngineEvent::Error`，仍可使用 TCP 和 HTTP Tracker。libp2p 发现网络使用独立的 TCP 监听端口。

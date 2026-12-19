@@ -1,11 +1,11 @@
 [package]
 name = "typebit"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 rust-version = "1.95"
 license-file = "LICENSE"
 authors = ["blueokanna, HyphenTeam"]
-description = "A no_std BitTorrent v1/v2 engine with std adapters for IPFS/UnixFS via Kubo and direct HTTP(S)/FTP transfers via curl."
+description = "A no_std BitTorrent v1/v2 engine with typebit:// links, optional libp2p discovery, IPFS/UnixFS and direct transfers."
 repository = "https://github.com/blueokanna/TypeBit"
 documentation = "https://docs.rs/typebit"
 readme = "README.md"
@@ -17,12 +17,14 @@ categories = [
 ]
 include = [
     "src/**",
+    "include/typebit.h",
     "tests/qbittorrent.rs",
     "tests/public_swarm.py",
     "tests/stun_behavior.py",
     "tests/transfers.rs",
     "tests/kubo_network.py",
     "tests/direct_sources.py",
+    "tests/loopback_comparison.py",
     "README.md",
     "README.zh-CN.md",
     "LICENSE",
@@ -36,18 +38,36 @@ name = "typebit"
 path = "src/lib.rs"
 
 [dependencies]
-nextjson = { version = "0.1.5", default-features = false, features = [
+nextjson = { version = "0.1.6", default-features = false, features = [
     "derive",
 ] }
 rustbinary = { version = "0.1.10", default-features = false }
 tzcraft = { version = "0.1.2", default-features = false }
 courierust = { version = "1.1.3", default-features = false }
-socket2 = { version = "0.6.5", optional = true }
+recurse-x = { version = "0.2.7", default-features = false, features = [
+    "std",
+], optional = true }
+socket2 = { version = "0.6.7", optional = true }
+libp2p = { version = "0.57.1", default-features = false, optional = true, features = [
+    "ed25519",
+    "identify",
+    "kad",
+    "macros",
+    "noise",
+    "tcp",
+    "tokio",
+    "yamux",
+] }
+tokio = { version = "1.54.2", default-features = false, optional = true, features = [
+    "rt",
+    "time",
+] }
 
 [features]
 default = ["simd"]
 simd = []
-std = ["tzcraft/std", "courierust/std", "socket2"]
+std = ["tzcraft/std", "courierust/std", "socket2", "dep:recurse-x"]
+libp2p = ["std", "dep:libp2p", "dep:tokio"]
 ffi = ["std"]
 
 [[bench]]

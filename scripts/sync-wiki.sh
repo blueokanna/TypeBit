@@ -6,6 +6,7 @@
 # docs/wiki/ into it, and pushes.
 #
 # Requirements:
+#   - Python 3
 #   - GitHub CLI (`gh`) installed and authenticated: `gh auth login`
 #
 # Usage:
@@ -37,8 +38,8 @@ echo "cloning wiki for $TARGET ..."
 gh repo clone "$TARGET.wiki" "$TMP" -- --quiet
 
 echo "mirroring docs/wiki -> wiki ..."
-find "$TMP" -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
-cp -R docs/wiki/. "$TMP"/
+git -C "$TMP" rm -r --quiet --ignore-unmatch '*.md'
+python3 "$(dirname "$0")/render-wiki.py" "$TARGET" "$TMP"
 
 git -C "$TMP" add -A
 if git -C "$TMP" diff --cached --quiet; then

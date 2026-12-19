@@ -97,6 +97,16 @@ impl NetAddr {
     /// code concatenated the port directly onto the address
     /// (`128.241.252.3449779`) which made peer rows and ban logs unreadable.
     pub fn write_to(&self, buf: &mut [u8]) -> Result<usize> {
+        // A fully expanded bracketed IPv6 address with port fits in 47 bytes.
+        // Format in scratch space for small caller buffers so failure is atomic.
+        if buf.len() < 47 {
+            let mut scratch = [0; 47];
+            let n = self.write_to(&mut scratch)?;
+            buf.get_mut(..n)
+                .ok_or(Error::TooLarge)?
+                .copy_from_slice(&scratch[..n]);
+            return Ok(n);
+        }
         let mut w = 0usize;
         match *self {
             NetAddr::V4(ip, port) => {
@@ -284,6 +294,18 @@ pub trait Host {
         0
     }
 
+    /// Submit a web seed range, deferring it on `WouldBlock` without charging
+    /// rate limits or penalizing the mirror. A zero ID selects synchronous I/O.
+    fn submit_range_get(
+        &mut self,
+        url: &str,
+        start: u64,
+        end: u64,
+        timeout_ms: u64,
+    ) -> Result<u64> {
+        Ok(self.http_get_range_async(url, start, end, timeout_ms))
+    }
+
     /// Drain completed async HTTP jobs as `(job id, result)` — the body on
     /// success, the error kind on failure/timeout. Jobs not returned here
     /// are still pending on the worker.
@@ -307,9 +329,8 @@ pub trait Host {
 
     /// Resolve a hostname to an IP endpoint (with `port`). Returns `None`
     /// when the platform cannot resolve (or the name does not exist). This
-    /// is used to bootstrap the DHT from its well-known router hostnames
-    /// (BEP-5) — tracker URLs are always resolved inside `http_get` and
-    /// never go through this hook.
+    /// is used by the default resolver for DHT bootstrap and UDP trackers.
+    /// HTTP requests use the HTTP client's resolver.
     fn resolve_host(&self, _host: &str, _port: u16) -> Option<NetAddr> {
         None
     }

@@ -67,11 +67,17 @@ impl InfoHash {
     }
     /// Hex encoding (allocating).
     pub fn to_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut s = String::with_capacity(self.len as usize * 2);
-        for b in self.as_bytes() {
-            s.push_str(&format!("{:02x}", b));
+        for &b in self.as_bytes() {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 15) as usize] as char);
         }
         s
+    }
+    /// A tracker-free TypeBit URI containing the full swarm identity.
+    pub fn to_typebit_uri(&self) -> String {
+        format!("typebit://{}", self.to_hex())
     }
     /// Parse 40-hex (v1) or 64-hex (v2) string.
     pub fn from_hex(s: &str) -> Result<InfoHash> {
@@ -91,11 +97,11 @@ impl InfoHash {
     }
     /// Parse a `btmh` multihash (`1220` + 64 hex) as used in magnet links.
     pub fn from_multihash(s: &str) -> Result<InfoHash> {
-        if let Some(rest) = s.strip_prefix("1220") {
-            return InfoHash::from_hex(rest);
+        match s.len() {
+            68 => Self::from_hex(s.strip_prefix("1220").ok_or(Error::Magnet)?),
+            64 => Self::from_hex(s),
+            _ => Err(Error::Magnet),
         }
-        // tolerate raw 64-hex too
-        InfoHash::from_hex(s)
     }
 }
 

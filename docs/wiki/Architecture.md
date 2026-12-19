@@ -1,8 +1,6 @@
 # Architecture
 
-TypeBit is one `no_std` crate with a single dependency direction: **the
-engine asks [`Host`](https://docs.rs/typebit/latest/typebit/trait.Host.html)
-for every OS primitive, and nothing reaches back.**
+TypeBit's `no_std + alloc` core obtains BitTorrent I/O, time and entropy through [`Host`](../../src/platform.rs). With `std`, the engine can also run verification workers. The optional libp2p discovery network has its own sockets, identity and Tokio runtime handle.
 
 ## Layering
 
@@ -15,29 +13,29 @@ for every OS primitive, and nothing reaches back.**
 │  typebit::Engine                                          │
 │   ├─ TorrentSession × N   (per-torrent state machine)     │
 │   ├─ Dht                  (Kademlia: table, KRPC, lookups)│
+│   ├─ Discovery            (optional libp2p swarm)         │
 │   ├─ DiskCache            (write-back + read-through LRU) │
 │   ├─ UtpManager           (BEP-29 transport)              │
 │   ├─ PortMapManager       (NAT-PMP / UPnP IGD)            │
 │   ├─ LsdScheduler         (BEP-14 multicast announce)     │
 │   └─ VerifyPool           (multi-core piece hashing)      │
 └───────────────────────────┬──────────────────────────────┘
-                            │ every primitive, non-blocking
+                            │ BitTorrent I/O
 ┌───────────────────────────▼──────────────────────────────┐
-│  typebit::Host  ◄── YOU IMPLEMENT THIS (or StdHost)      │
+│  typebit::Host  ◄── application adapter or StdHost       │
 │   sockets · files · clock · RNG · DNS · HTTP              │
 └──────────────────────────────────────────────────────────┘
 ```
 
-The engine never touches the OS. `Host` supplies ~18 primitives; the engine
-drives hundreds of peers from one thread, so the methods **must not block**
-(`tcp_recv`/`udp_recv` return `Err(Error::WouldBlock)` when idle).
+The engine polls multiple peers on one thread. Socket callbacks such as `tcp_recv` and `udp_recv` return `Err(Error::WouldBlock)` when idle.
 
 ## Module map
 
 ```
 src/
-  platform.rs   the Host trait + NetAddr/ConnId/DiskId — the only seam
+  platform.rs   Host trait and NetAddr/ConnId/DiskId
   engine.rs     Engine: owns sessions, DHT, cache, uTP, portmap, LSD, pool
+  engine/discovery.rs   [libp2p] provider registration and lookup
   session.rs    TorrentSession: one torrent's state machine (peers, pieces,
                 trackers, web seeds, metadata fetch, choke passes)
   wire.rs       peer-wire codec (BEP-6/9/10/11), bounded frames
@@ -48,8 +46,7 @@ src/
   lsd.rs        BEP-14 local peer discovery
   pex.rs        BEP-11 peer exchange
   utp.rs        BEP-29 uTP with LEDBAT
-  leech.rs      anti-leech: reciprocity scoring, corrupt accountability,
-                reputation store, bans. Depends ONLY on platform.
+  leech.rs      peer scoring, corrupt piece attribution, reputation and bans
   ratelimit.rs  token-bucket rate limiting
   scheduler.rs  utility-driven piece scheduling
   picker.rs     stateless piece/block selection over scheduler utilities
@@ -63,49 +60,32 @@ src/
   monitoring.rs swarm recoverability estimation
   links.rs      transfer URI parsing and whole-file digests
   transfer.rs   std adapters for Kubo and curl
-  magnet.rs     magnet URI (BEP-9/53)
+  magnet.rs     TypeBit and magnet URI parsing and formatting
   bencode.rs    dependency-free bencode codec with depth/size limits
   crypto/       SHA-1/256/512, Ed25519, ChaCha20, MD4, base58/32/64, CSPRNG
   host_std.rs   [std] OS-backed Host implementation
+  host_std/ranges.rs   [std] bounded HTTP range workers for web seeds
   ffi.rs        [ffi] extern "C" bridge
 ```
 
 ## The tick pipeline
 
-Every `Engine::tick()` does, in order:
+The application drives `Engine::tick()` and consumes events with `take_events()`.
 
-1. **Timers** — flush the disk cache (bounded per tick), refresh DHT
-   buckets, re-bootstrap if the table is tiny, re-announce on cadence.
-2. **TCP pump** — advance non-blocking connects (`tcp_connect_done`),
-   complete SOCKS5 handshakes, feed peer sockets, drain outgoing buffers
-   through the global + per-session token buckets.
-3. **UDP pump** — one datagram budget per tick: route DHT KRPC, UDP
-   tracker responses, LSD announces, NAT-PMP/SSDP, uTP packets.
-4. **Sessions** — announce to trackers (HTTP sync / UDP async), drive
-   metadata fetches, run choke/unchoke passes, issue piece requests,
-   drain web-seed block fetches.
-5. **Verify** — hand assembled pieces to the pool (or verify inline),
-   drain results, complete or punish pieces.
-6. **Events** — append to the `events` queue for `take_events()`.
+1. Poll the optional libp2p swarm, accept inbound TCP connections and release stale connections.
+2. Update port mappings and rate budgets. Process UDP datagrams, µTP connections, TCP peers, SOCKS5 handshakes and BEP-5 maintenance.
+3. Route completed HTTP jobs to their sessions. Rotate the starting session, process peer candidates and issue metadata, block and web seed requests. Flush outgoing peer messages.
+4. Collect verification results for the current run of each task. Submit newly assembled pieces to the bounded worker pool. Verify inline on `no_std` builds or when the pool rejects a job.
+5. Periodically flush the disk cache, announce eligible torrents on the LAN and report the DHT node count.
 
-Everything is bounded per tick (datagram budget, cache flush budget,
-request pipeline), so one slow peer or a hostile LAN can never freeze the
-loop.
+`StdHost` runs tracker requests, web seed ranges and DNS queries on background workers. Synchronous host callbacks, disk operations and inline verification can extend a tick. See [resource limits](../../README.md#resource-limits) for the queue and memory budgets.
 
-## Key design decisions
+## Piece lifecycle
 
-- **One code path, two execution strategies** — piece verification is a pure
-  function; `VerifyPool` (threads under `std`) and inline (`no_std`) share it,
-  so results are bit-identical.
-- **Token buckets at the choke points** — the global rate is enforced where
-  bytes actually flow (peer send loop, request issuance), not in a separate
-  accounting pass.
-- **UDP is optional, never fatal** — if `udp_open` fails, `start()` still
-  succeeds; DHT/UDP-trackers degrade and the engine emits
-  `EngineEvent::Error { code: 0 }`.
-- **Anti-leech is behavior-first** — client fingerprinting is a *soft*
-  signal; bans and disconnects come only from measured misbehavior.
-  `leech` depends only on `platform`, so it is unit-testable in isolation.
-- **The picker is stateless** — everything it needs is passed in
-  (scheduler utilities, availability, peer bitfield, priorities, endgame
-  flag), so scheduling logic is trivially testable.
+`Picker` uses file priorities, availability, scheduler scores and the peer bitfield. Global and per-session token buckets limit requests and outgoing traffic. The web seed scheduler reserves download credit once a request is accepted.
+
+`Assembly` stores incoming peer blocks by index and tracks byte ranges. Duplicate data cannot replace bytes already received. When the ranges cover the piece, the session hands a contiguous buffer to `verify_piece`, either inline or in `VerifyPool`. Each run has a separate identifier. Pausing or removing the task invalidates outstanding worker results.
+
+The session writes a verified piece before sending `Have`. A piece contained in one file can transfer its buffer to the write cache and then to the clean read cache. A v1 piece spanning files is written in separate ranges. A write failure withholds `Have` and fails the session. Call `flush_cache` before persisting a snapshot to synchronize the files with storage.
+
+If `udp_open` fails, the engine emits `EngineEvent::Error` with code 0. TCP and HTTP trackers remain available. Provider discovery over libp2p uses a separate TCP listener.

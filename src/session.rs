@@ -44,6 +44,8 @@ const METADATA_SERVED_IDLE_TIMEOUT_MS: u64 = 10_000;
 /// re-issued to another peer.
 const METADATA_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
+const MAX_METADATA_REQUESTS: u32 = 8;
+
 /// A corrupt-feeding peer is retried (fresh fetch), but a hostile peer that
 /// always returns garbage must not make us loop forever.
 const MAX_METADATA_HASH_FAILS: u32 = 5;
@@ -315,7 +317,7 @@ pub enum SessionStatus {
     Paused,
     /// Stopped (files closed).
     Stopped,
-    /// Terminal failure.
+    /// The current run failed. Retry I/O or metadata hash failures with `start`.
     Failed,
 }
 
@@ -461,6 +463,18 @@ pub struct MetadataFetch {
     pub outstanding: u32,
 }
 
+impl Default for MetadataFetch {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            pieces: BTreeMap::new(),
+            // Piece zero is requestable before any peer tells us the size.
+            requested: Bitfield::new(1),
+            outstanding: 0,
+        }
+    }
+}
+
 /// One parallel in-flight web-seed (BEP-19) block fetch.
 #[derive(Debug, Clone, Copy)]
 pub struct WebSeedJob {
@@ -498,7 +512,7 @@ pub struct WebSeedState {
     pub next_block: u16,
     /// Total blocks in the current piece.
     pub total_blocks: u16,
-    /// Assembled piece bytes (len == piece length).
+    /// Bytes through the highest returned range. Holes are tracked by outstanding jobs.
     pub data: Vec<u8>,
     /// Round-robin cursor across mirrors.
     pub seed_idx: usize,
@@ -545,8 +559,8 @@ pub struct TorrentSession {
     requested_at: BTreeMap<(u32, u16), u64>,
     /// Per-piece peer availability counts.
     pub availability: Vec<u32>,
-    /// Assembling piece buffers (piece → bytes).
-    assembling: BTreeMap<u32, Vec<u8>>,
+    /// Sparse piece buffers, indexed by piece and then by standard block.
+    assembling: BTreeMap<u32, crate::piece::Assembly>,
     /// Open file handles aligned with torrent.files; `None` = the file is
     /// SKIPPED (no selected piece) and is never opened or preallocated, so
     /// a selective download never even creates a `.part` file for files the
@@ -607,6 +621,9 @@ pub struct TorrentSession {
     metadata: Option<MetadataFetch>,
     /// Explicit magnet trackers retained until metadata reveals the private flag.
     magnet_trackers: Vec<String>,
+    /// Explicit BEP-9 endpoints survive a pause and can retry after disconnect.
+    magnet_peers: Vec<NetAddr>,
+    next_peer_retry: u64,
     /// Wall time (ms) of the last issued `ut_metadata` request.
     last_metadata_request_at: u64,
     layers: Option<crate::piece_layers::LayerFetch>,
@@ -649,9 +666,6 @@ pub struct TorrentSession {
     hold_data_until_priorities: bool,
     /// Unique payload bytes supplied by each connection, pending the piece hash.
     piece_suppliers: BTreeMap<u32, BTreeMap<ConnId, u32>>,
-    /// Exact received-byte accounting per assembling piece (byte-exact
-    /// completion — see [`crate::piece::PieceBytes`]).
-    piece_bytes: BTreeMap<u32, crate::piece::PieceBytes>,
     /// Assembled pieces handed to the verifier (piece → bytes), drained by
     /// the engine each tick.
     pending_verify: BTreeMap<u32, Vec<u8>>,
@@ -660,6 +674,8 @@ pub struct TorrentSession {
     last_swarm_empty_at: u64,
     /// Pieces awaiting a verification result.
     verifying: BTreeSet<u32>,
+    /// Pool-assigned identifier for this run, invalidated on pause or stop.
+    pub(crate) verify_generation: u64,
     /// Config.
     pub cfg: SessionConfig,
 }
@@ -762,6 +778,8 @@ impl TorrentSession {
             external_ports: BTreeMap::new(),
             metadata: None,
             magnet_trackers: Vec::new(),
+            magnet_peers: Vec::new(),
+            next_peer_retry: 0,
             layers: None,
             proofs: Default::default(),
             last_metadata_request_at: 0,
@@ -787,9 +805,9 @@ impl TorrentSession {
             verified_bytes: 0,
             hold_data_until_priorities: false,
             piece_suppliers: BTreeMap::new(),
-            piece_bytes: BTreeMap::new(),
             pending_verify: BTreeMap::new(),
             verifying: BTreeSet::new(),
+            verify_generation: 0,
             last_swarm_empty_at: 0,
             torrent: Some(torrent),
             cfg,
@@ -862,12 +880,14 @@ impl TorrentSession {
             pex_known: Vec::new(),
             external_ports: BTreeMap::new(),
             magnet_trackers: magnet.trackers.clone(),
-            metadata: Some(MetadataFetch {
-                size: 0,
-                pieces: BTreeMap::new(),
-                requested: Bitfield::new(0),
-                outstanding: 0,
-            }),
+            magnet_peers: magnet
+                .peers
+                .iter()
+                .copied()
+                .take(crate::magnet::MAX_HINTS)
+                .collect(),
+            next_peer_retry: 0,
+            metadata: Some(MetadataFetch::default()),
             layers: None,
             proofs: Default::default(),
             last_metadata_request_at: 0,
@@ -889,9 +909,9 @@ impl TorrentSession {
             verified_bytes: 0,
             hold_data_until_priorities: false,
             piece_suppliers: BTreeMap::new(),
-            piece_bytes: BTreeMap::new(),
             pending_verify: BTreeMap::new(),
             verifying: BTreeSet::new(),
+            verify_generation: 0,
             last_swarm_empty_at: 0,
             cfg,
         })
@@ -902,8 +922,17 @@ impl TorrentSession {
         if self.is_active() {
             return Ok(());
         }
+        if self.torrent.is_none() && self.layers.is_none() && self.metadata.is_none() {
+            // Only a hash mismatch can be repaired by asking another peer.
+            if self.metadata_hash_fails < MAX_METADATA_HASH_FAILS {
+                return Err(Error::MetaInfo);
+            }
+            self.metadata_hash_fails = 0;
+            self.metadata = Some(MetadataFetch::default());
+        }
         self.open_files(ctx)?;
         self.candidate_history.clear();
+        self.next_peer_retry = ctx.now;
         self.status = if self.torrent.is_none() {
             SessionStatus::FetchingMetadata
         } else if self.selected_piece_count == 0 {
@@ -961,6 +990,36 @@ impl TorrentSession {
         }
     }
 
+    fn cancel_verification(&mut self) {
+        self.verify_generation = 0;
+        self.pending_verify.clear();
+        for piece in core::mem::take(&mut self.verifying) {
+            self.pieces.reset_piece(piece);
+            self.assembling.remove(&piece);
+            self.piece_suppliers.remove(&piece);
+        }
+    }
+
+    // Invalidate the whole run before a retry, including jobs whose results
+    // may still be in transit. Keep dirty pages and file handles for retry.
+    fn cancel_transfers<H: Host>(&mut self, ctx: &mut SessionCtx<'_, H>) {
+        self.cancel_verification();
+        self.abort_webseed_piece();
+        self.connect_queue.clear();
+        for conn in self.peers.keys().copied().collect::<Vec<_>>() {
+            self.drop_peer(conn, FailureCategory::Closed, ctx);
+        }
+    }
+
+    fn fail_open<H: Host>(&mut self, ctx: &mut SessionCtx<'_, H>) {
+        self.status = SessionStatus::Failed;
+        self.cancel_transfers(ctx);
+        ctx.events.push(EngineEvent::Error {
+            code: 3,
+            detail: "file_open_failed",
+        });
+    }
+
     /// Pause — the download must stop IMMEDIATELY. Merely flipping the
     /// status is not enough: request blocks already in flight keep arriving
     /// and get verified/written, so the user sees "paused but still
@@ -971,13 +1030,8 @@ impl TorrentSession {
             return;
         }
         self.status = SessionStatus::Paused;
-        self.abort_webseed_piece();
-        self.connect_queue.clear();
         self.announce_to_tracker(ctx, TrackerEvent::Stopped);
-        let conns: Vec<ConnId> = self.peers.keys().copied().collect();
-        for c in conns {
-            self.drop_peer(c, FailureCategory::Closed, ctx);
-        }
+        self.cancel_transfers(ctx);
     }
 
     /// Resume from pause.
@@ -986,7 +1040,11 @@ impl TorrentSession {
             return;
         }
         if self.start(ctx).is_err() {
-            self.status = SessionStatus::Failed;
+            if self.torrent.is_none() {
+                self.fail_metadata(ctx);
+            } else {
+                self.fail_open(ctx);
+            }
         }
     }
 
@@ -996,12 +1054,7 @@ impl TorrentSession {
             self.announce_to_tracker(ctx, TrackerEvent::Stopped);
         }
         self.status = SessionStatus::Stopped;
-        self.abort_webseed_piece();
-        self.connect_queue.clear();
-        let conns: Vec<ConnId> = self.peers.keys().copied().collect();
-        for c in conns {
-            self.drop_peer(c, FailureCategory::Closed, ctx);
-        }
+        self.cancel_transfers(ctx);
         self.sync_files(ctx.host, ctx.cache)?;
         for f in self.files.drain(..).flatten() {
             ctx.cache.invalidate_clean(f, 0, u64::MAX);
@@ -1189,7 +1242,7 @@ impl TorrentSession {
     }
 
     /// Restore persisted state onto a freshly re-created session (smart
-    /// resume): verified/partial pieces, per-file priorities, per-task rate
+    /// resume): verified pieces, per-file priorities, per-task rate
     /// limits, and the anti-leech reputation ledger. Call right after
     /// construction and before `start`.
     #[allow(clippy::too_many_arguments)] // single restore entry point, engine-only call
@@ -1208,14 +1261,17 @@ impl TorrentSession {
         // standard block slot may only be partially filled, so reusing it
         // could let a zero-filled hole reach the hasher (permanent hash
         // failures on large pieces). Every partial piece is re-downloaded.
-        self.pieces
-            .set_have_from_bytes(have, self.pieces.piece_count())?;
+        if !matches!(self.status, SessionStatus::Stopped | SessionStatus::Paused) {
+            return Err(Error::InvalidInput);
+        }
+        if !priorities.is_empty() && self.torrent.is_none() {
+            return Err(Error::NotFound);
+        }
+        self.pieces.restore(have, &[])?;
+        self.assembling.clear();
+        self.piece_suppliers.clear();
         let _ = partial;
-        if !priorities.is_empty() {
-            let t = match &self.torrent {
-                Some(t) => t,
-                None => return Err(Error::NotFound),
-            };
+        if let Some(t) = self.torrent.as_ref().filter(|_| !priorities.is_empty()) {
             let n = core::cmp::min(priorities.len(), t.files.len());
             self.cfg.file_priorities.clear();
             self.cfg
@@ -1355,6 +1411,14 @@ impl TorrentSession {
     /// [`Self::requests_need_priority_sweep`] is set.
     fn cancel_skipped_piece_requests<H: Host>(&mut self, ctx: &'_ mut SessionCtx<'_, H>) {
         self.requests_need_priority_sweep = false;
+        self.assembling.retain(|&piece, _| {
+            if self.piece_priorities[piece as usize] > 0 {
+                return true;
+            }
+            self.piece_suppliers.remove(&piece);
+            self.pieces.reset_piece(piece);
+            false
+        });
         if self.requested_by.is_empty() {
             return;
         }
@@ -1398,18 +1462,16 @@ impl TorrentSession {
 
     // ---------- tick ----------
 
-    /// Advance time-based logic. Called by the engine every loop.
+    /// Advance the session. File errors are reported through `ctx.events`.
     pub fn tick<H: Host>(&mut self, ctx: &'_ mut SessionCtx<'_, H>) {
-        match self.status {
-            SessionStatus::Stopped | SessionStatus::Paused | SessionStatus::Failed => return,
-            _ => {}
+        let _ = self.tick_checked(ctx);
+    }
+
+    pub(crate) fn tick_checked<H: Host>(&mut self, ctx: &mut SessionCtx<'_, H>) -> Result<()> {
+        if !self.is_active() {
+            return Ok(());
         }
-        // A runtime priority change may have selected files that were never
-        // opened — open them now (idempotent, skipped files stay closed).
-        if self.files_need_reopen && self.open_files(ctx).is_err() {
-            self.status = SessionStatus::Failed;
-            return;
-        }
+        self.open_pending_files(ctx)?;
         // Cancel outstanding requests for pieces the user just skipped.
         if self.requests_need_priority_sweep {
             self.cancel_skipped_piece_requests(ctx);
@@ -1424,6 +1486,12 @@ impl TorrentSession {
         }
         // anti-leech: expire bans, keep the list bounded
         self.bans.sweep(ctx.now);
+        if !self.magnet_peers.is_empty() && ctx.now >= self.next_peer_retry && !self.is_private() {
+            for i in 0..self.magnet_peers.len() {
+                self.enqueue_peer(self.magnet_peers[i], DiscoverySource::Manual, ctx.now);
+            }
+            self.next_peer_retry = ctx.now.saturating_add(60_000);
+        }
         // anti-leech: age out stale reputation entries
         self.reputation.sweep(ctx.now);
         // endgame detection (relative to the selected pieces)
@@ -1485,10 +1553,11 @@ impl TorrentSession {
                 }
             }
         }
-        // web seeds (BEP-19): supplement peer downloads, one block per tick
+        // Web seed ranges supplement peer downloads (BEP-19).
         self.drive_webseed(ctx);
         // update monitor rates
         self.update_monitor_rates(ctx.now);
+        Ok(())
     }
 
     fn update_monitor_rates(&mut self, now: u64) {
@@ -1511,9 +1580,8 @@ impl TorrentSession {
 
     // ---------- web seeds (BEP-19) ----------
 
-    /// Fetch pieces from web seeds: one 16 KiB block per tick through the
-    /// blocking host HTTP seam, assembled and handed to the existing
-    /// verification pipeline. Only pieces fully contained within a single
+    /// Fetch web seed blocks through a bounded range window, or one block
+    /// per tick for synchronous hosts. Only pieces fully contained within a single
     /// file are fetchable — a web seed serves each file as a separate
     /// resource, so a piece straddling a file boundary cannot be requested.
     ///
@@ -1529,7 +1597,9 @@ impl TorrentSession {
         let now = ctx.now;
         // (a) pick a piece when idle
         if self.webseed.piece.is_none() {
-            if now < self.webseed.retry_at {
+            if now < self.webseed.retry_at
+                || self.pieces.active_count() >= self.assembly_limit(ctx.cache)
+            {
                 return;
             }
             let t = match self.torrent.as_ref() {
@@ -1541,7 +1611,7 @@ impl TorrentSession {
                 self.webseed.piece = Some(p);
                 self.webseed.next_block = 0;
                 self.webseed.total_blocks = block_count_for(len);
-                self.webseed.data = vec![0u8; len as usize];
+                self.webseed.data = Vec::new();
                 self.webseed.seed_fails = vec![0u32; self.web_seeds.len()];
             } else {
                 return; // nothing fetchable right now
@@ -1601,28 +1671,36 @@ impl TorrentSession {
             if ctx.cache.tick_down_budget() < blen || self.download_limit.available(now) < blen {
                 return;
             }
-            ctx.cache.tick_down_consume(blen);
-            self.download_limit.consume(blen, now);
+            let submission = if self.cfg.proxy.is_none() {
+                ctx.host
+                    .submit_range_get(&url, range_start, range_end, self.cfg.webseed.timeout_ms)
+            } else {
+                Ok(0)
+            };
+            if submission == Err(Error::WouldBlock) {
+                return;
+            }
             if self.webseed.retry_blocks.pop().is_none() {
                 self.webseed.next_block += 1;
             }
-            if self.cfg.proxy.is_none() {
-                let job_id = ctx.host.http_get_range_async(
-                    &url,
-                    range_start,
-                    range_end,
-                    self.cfg.webseed.timeout_ms,
-                );
-                if job_id != 0 {
-                    self.webseed.in_flight.push(WebSeedJob {
-                        job_id,
-                        piece,
-                        block,
-                        len: blen,
-                        seed,
-                    });
-                    continue;
+            let job_id = match submission {
+                Ok(id) => id,
+                Err(error) => {
+                    self.webseed_apply_block(seed, block, blen, Err(error), &[], now);
+                    return;
                 }
+            };
+            ctx.cache.tick_down_consume(blen);
+            self.download_limit.consume(blen, now);
+            if job_id != 0 {
+                self.webseed.in_flight.push(WebSeedJob {
+                    job_id,
+                    piece,
+                    block,
+                    len: blen,
+                    seed,
+                });
+                continue;
             }
             // Fetch at most one block per tick on the blocking host path.
             let timeout = self.cfg.webseed.timeout_ms;
@@ -1666,7 +1744,10 @@ impl TorrentSession {
             Ok(()) if body.len() as u64 == blen => {
                 let off = (block as u32 * BLOCK_LEN) as usize;
                 // Defense-in-depth: never copy past the assembled buffer.
-                if off + body.len() <= self.webseed.data.len() {
+                if off + body.len() <= self.pieces.piece_length() as usize {
+                    if self.webseed.data.len() < off + body.len() {
+                        self.webseed.data.resize(off + body.len(), 0);
+                    }
                     self.webseed.data[off..off + body.len()].copy_from_slice(body);
                     self.downloaded_bytes += body.len() as u64;
                     ok = true;
@@ -1766,10 +1847,10 @@ impl TorrentSession {
         let blen = core::cmp::min(BLOCK_LEN, pi.len - begin) as u64;
         let range_start = pi.offset + begin as u64;
         let range_end = range_start + blen - 1;
-        let base = self.web_seeds.get(seed % self.web_seeds.len())?.clone();
+        let base = self.web_seeds.get(seed)?;
         let url = if t.files.len() == 1 {
             // single-file torrent: the web seed URL points at the file
-            base
+            base.clone()
         } else {
             // multi-file: append the percent-encoded relative path
             let mut u = String::from(base.trim_end_matches('/'));
@@ -1802,7 +1883,7 @@ impl TorrentSession {
         }
         self.webseed.next_block = 0;
         self.webseed.total_blocks = 0;
-        self.webseed.data.clear();
+        self.webseed.data = Vec::new();
         self.webseed.seed_fails.clear();
         self.webseed.in_flight.clear();
         self.webseed.retry_blocks.clear();
@@ -2626,34 +2707,15 @@ impl TorrentSession {
                     let cap = (ms as usize).min(legit_cap).max(peer.msgs.max_frame());
                     peer.msgs.set_max_frame(cap);
                 }
-            }
-            if self.torrent.is_none() {
-                let meta_id = self.peers.get(&conn).and_then(|p| p.ext_metadata);
-                // Bounded: don't pile up more than 8 redundant asks for
-                // piece 0 (all direct asks are for piece 0 until total_size
-                // is known). Once saturated, the request-timeout sweep
-                // releases them.
-                let saturated = self
-                    .metadata
-                    .as_ref()
-                    .map(|m| m.outstanding >= 8)
-                    .unwrap_or(true);
-                if let Some(meta_id) = meta_id {
-                    if !saturated {
-                        let msg = Message::Extended {
-                            id: meta_id,
+                // Race a bounded number of peers until the metadata size is known.
+                if let (Some(id), Some(m)) = (peer.ext_metadata, self.metadata.as_mut()) {
+                    if m.size == 0 && m.outstanding < MAX_METADATA_REQUESTS {
+                        peer.send(&Message::Extended {
+                            id,
                             payload: MetadataMsg::Request { piece: 0 }.encode(),
-                        };
-                        if let Some(p) = self.peers.get_mut(&conn) {
-                            p.send(&msg);
-                        }
-                        if let Some(m) = self.metadata.as_mut() {
-                            m.outstanding += 1;
-                            if m.requested.is_empty() {
-                                m.requested = Bitfield::new(1);
-                            }
-                            m.requested.set(0);
-                        }
+                        });
+                        m.outstanding += 1;
+                        m.requested.set(0);
                         self.last_metadata_request_at = ctx.now;
                     }
                 }
@@ -2731,6 +2793,8 @@ impl TorrentSession {
                 };
                 if meta.size == 0 {
                     meta.size = total_size;
+                    // Redundant piece-zero requests use a single bitmap slot.
+                    meta.outstanding = 0;
                     meta.requested = Bitfield::new(total_size.div_ceil(16 * 1024));
                 } else if meta.size != total_size {
                     return Err(Error::Protocol);
@@ -2741,7 +2805,9 @@ impl TorrentSession {
                 use alloc::collections::btree_map::Entry;
                 if let Entry::Vacant(e) = meta.pieces.entry(piece) {
                     e.insert(data);
-                    meta.outstanding = meta.outstanding.saturating_sub(1);
+                    if meta.requested.get(piece) {
+                        meta.outstanding = meta.outstanding.saturating_sub(1);
+                    }
                     meta.requested.set(piece);
                 }
                 // try to finalize
@@ -2749,9 +2815,11 @@ impl TorrentSession {
             }
             MetadataMsg::Reject { piece } => {
                 if let Some(m) = self.metadata.as_mut() {
-                    if m.requested.get(piece) {
+                    if m.requested.get(piece) && !m.pieces.contains_key(&piece) {
                         m.outstanding = m.outstanding.saturating_sub(1);
-                        m.requested.clear(piece);
+                        if m.size != 0 || m.outstanding == 0 {
+                            m.requested.clear(piece);
+                        }
                     }
                 }
             }
@@ -2760,30 +2828,19 @@ impl TorrentSession {
     }
 
     fn try_finalize_metadata<H: Host>(&mut self, ctx: &'_ mut SessionCtx<'_, H>) {
-        let complete = {
-            let m = match self.metadata.as_ref() {
-                Some(m) => m,
-                None => return,
-            };
-            if m.size == 0 {
-                false
-            } else {
-                let np = m.size.div_ceil(16 * 1024);
-                m.pieces.len() as u32 >= np && (0..np).all(|i| m.pieces.contains_key(&i))
-            }
+        let Some(m) = self.metadata.as_mut() else {
+            return;
         };
-        if !complete {
+        // The receiver validates the index and exact length before insertion.
+        // Distinct keys covering the whole range are already in wire order.
+        if m.size == 0 || m.pieces.len() != m.size.div_ceil(16 * 1024) as usize {
             return;
         }
-        let mut raw = Vec::new();
-        let np = {
-            let m = self.metadata.as_ref().unwrap();
-            m.size.div_ceil(16 * 1024)
-        };
-        for i in 0..np {
-            if let Some(d) = self.metadata.as_ref().unwrap().pieces.get(&i) {
-                raw.extend_from_slice(d);
-            }
+        let mut parts = core::mem::take(&mut m.pieces).into_values();
+        let mut raw = parts.next().unwrap_or_default();
+        raw.reserve_exact(m.size as usize - raw.len());
+        for part in parts {
+            raw.extend_from_slice(&part);
         }
         let hash_ok = if self.info_hash.is_v1() {
             crate::crypto::Sha1::digest(&raw) == self.info_hash.full()[..20]
@@ -2793,18 +2850,9 @@ impl TorrentSession {
         if !hash_ok {
             self.metadata_hash_fails = self.metadata_hash_fails.saturating_add(1);
             if self.metadata_hash_fails >= MAX_METADATA_HASH_FAILS {
-                self.metadata = None;
-                self.status = SessionStatus::Failed;
-                ctx.events.push(EngineEvent::MetadataFailed {
-                    info_hash: self.info_hash,
-                });
+                self.fail_metadata(ctx);
             } else {
-                self.metadata = Some(MetadataFetch {
-                    size: 0,
-                    pieces: BTreeMap::new(),
-                    requested: Bitfield::new(0),
-                    outstanding: 0,
-                });
+                self.metadata = Some(MetadataFetch::default());
                 self.last_metadata_request_at = 0;
                 self.status = SessionStatus::FetchingMetadata;
             }
@@ -2812,9 +2860,7 @@ impl TorrentSession {
         }
         self.metadata_hash_fails = 0;
         match Torrent::from_info_and_layers(&raw, Vec::new(), Some(self.info_hash)) {
-            Ok(t) => {
-                self.install_torrent(t, ctx);
-            }
+            Ok(t) => self.install_resolved(t, false, ctx),
             Err(_) if self.info_hash.is_v2() => match crate::piece_layers::LayerFetch::new(raw) {
                 Ok(layers) => {
                     let private = layers.private;
@@ -2863,12 +2909,14 @@ impl TorrentSession {
     fn fail_metadata<H: Host>(&mut self, ctx: &mut SessionCtx<'_, H>) {
         self.metadata = None;
         self.status = SessionStatus::Failed;
+        self.cancel_transfers(ctx);
         ctx.events.push(EngineEvent::MetadataFailed {
             info_hash: self.info_hash,
         });
     }
 
     fn enter_private_swarm<H: Host>(&mut self, ctx: &mut SessionCtx<'_, H>) {
+        self.magnet_peers.clear();
         self.dht_started = false;
         if let Some(dht) = ctx.dht.as_mut() {
             dht.cancel_get_peers(self.tracker_hash);
@@ -2885,8 +2933,20 @@ impl TorrentSession {
         self.clear_tracker_peers(ctx);
     }
 
-    pub(crate) fn install_torrent<H: Host>(&mut self, t: Torrent, ctx: &'_ mut SessionCtx<'_, H>) {
+    fn open_pending_files<H: Host>(&mut self, ctx: &mut SessionCtx<'_, H>) -> Result<()> {
+        if self.files_need_reopen {
+            self.open_files(ctx).inspect_err(|_| self.fail_open(ctx))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install_torrent<H: Host>(
+        &mut self,
+        t: Torrent,
+        ctx: &mut SessionCtx<'_, H>,
+    ) -> Result<()> {
         self.install_resolved(t, false, ctx);
+        self.open_pending_files(ctx)
     }
 
     fn install_resolved<H: Host>(
@@ -2932,9 +2992,9 @@ impl TorrentSession {
         self.monitor.set_content_size(total_size);
         self.announce_at = ctx.now;
         self.pending_started_announce = active;
-        if active && self.open_files(ctx).is_err() {
-            self.status = SessionStatus::Failed;
-        }
+        // The wire decoder must not classify a local storage failure as a
+        // protocol violation. Open selected files in the session tick instead.
+        self.files_need_reopen = active;
         ctx.events.push(EngineEvent::MetadataComplete {
             info_hash: self.info_hash,
         });
@@ -2942,45 +3002,35 @@ impl TorrentSession {
 
     fn kick_metadata<H: Host>(&mut self, ctx: &'_ mut SessionCtx<'_, H>) {
         self.sweep_metadata_requests(ctx);
-        let conns: Vec<ConnId> = self.peers.keys().copied().collect();
-        for c in conns {
-            let can_request = {
-                let p = match self.peers.get(&c) {
-                    Some(p) => p,
-                    None => continue,
-                };
-                p.ext_metadata.is_some() && p.phase == PeerPhase::Ready
-            };
-            if !can_request {
-                continue;
+        let Some(m) = self.metadata.as_mut() else {
+            return;
+        };
+        if m.outstanding < MAX_METADATA_REQUESTS && !m.requested.all_set() {
+            let slots = (MAX_METADATA_REQUESTS - m.outstanding) as usize;
+            let mut ready: Vec<_> = self
+                .peers
+                .values_mut()
+                .filter(|p| p.phase == PeerPhase::Ready)
+                .filter_map(|p| Some((p.ext_metadata?, p)))
+                .take(slots + self.metadata_hash_fails as usize)
+                .collect();
+            // Rotate the first supplier after corrupt metadata instead of
+            // repeatedly asking the lowest connection ID.
+            if !ready.is_empty() {
+                let offset = self.metadata_hash_fails as usize % ready.len();
+                ready.rotate_left(offset);
             }
-            let peer = self.peers.get_mut(&c).unwrap();
-            let meta_id = peer.ext_metadata.unwrap();
-            let (start_piece, outstanding) = {
-                let m = self.metadata.as_mut().unwrap();
-                let np = if m.size == 0 {
-                    0
-                } else {
-                    m.size.div_ceil(16 * 1024)
+            for (id, peer) in ready.into_iter().take(slots) {
+                let Some(piece) = m.requested.next_clear_from(0) else {
+                    break;
                 };
-                let next = m
-                    .requested
-                    .next_clear_from(0)
-                    .filter(|p| np == 0 || *p < np);
-                (next, m.outstanding)
-            };
-            if outstanding < 8 {
-                if let Some(piece) = start_piece {
-                    if let Some(m) = self.metadata.as_mut() {
-                        m.requested.set(piece);
-                        m.outstanding += 1;
-                    }
-                    self.last_metadata_request_at = ctx.now;
-                    peer.send(&Message::Extended {
-                        id: meta_id,
-                        payload: MetadataMsg::Request { piece }.encode(),
-                    });
-                }
+                m.requested.set(piece);
+                m.outstanding += 1;
+                self.last_metadata_request_at = ctx.now;
+                peer.send(&Message::Extended {
+                    id,
+                    payload: MetadataMsg::Request { piece }.encode(),
+                });
             }
         }
         // keep the peer discovery flowing for metadata-only sessions
@@ -2995,28 +3045,9 @@ impl TorrentSession {
     /// piece returns to the pool of requestable pieces and `outstanding` is
     /// decremented so `kick_metadata` can re-issue it to another peer.
     fn sweep_metadata_requests<H: Host>(&mut self, ctx: &SessionCtx<'_, H>) {
-        let Some(m) = self.metadata.as_mut() else {
-            return;
-        };
-        if m.outstanding == 0 {
-            return;
+        if ctx.now.saturating_sub(self.last_metadata_request_at) >= METADATA_REQUEST_TIMEOUT_MS {
+            self.clear_metadata_requests();
         }
-        if ctx.now.saturating_sub(self.last_metadata_request_at) < METADATA_REQUEST_TIMEOUT_MS {
-            return;
-        }
-        let np = if m.size == 0 {
-            0
-        } else {
-            m.size.div_ceil(16 * 1024)
-        };
-        let mut released = 0u32;
-        for piece in 0..m.requested.len() {
-            if m.requested.get(piece) && !m.pieces.contains_key(&piece) && (np == 0 || piece < np) {
-                m.requested.clear(piece);
-                released += 1;
-            }
-        }
-        m.outstanding = m.outstanding.saturating_sub(released);
     }
 
     /// Release every outstanding metadata request (called when a peer
@@ -3026,19 +3057,13 @@ impl TorrentSession {
         let Some(m) = self.metadata.as_mut() else {
             return;
         };
-        let np = if m.size == 0 {
-            0
-        } else {
-            m.size.div_ceil(16 * 1024)
-        };
-        let mut released = 0u32;
-        for piece in 0..m.requested.len() {
-            if m.requested.get(piece) && !m.pieces.contains_key(&piece) && (np == 0 || piece < np) {
-                m.requested.clear(piece);
-                released += 1;
+        if m.outstanding != 0 {
+            m.outstanding = 0;
+            m.requested.clear_all();
+            for &piece in m.pieces.keys() {
+                m.requested.set(piece);
             }
         }
-        m.outstanding = m.outstanding.saturating_sub(released);
     }
 
     // ---------- tracker ----------
@@ -3413,8 +3438,22 @@ impl TorrentSession {
     /// Whether this session owns the async HTTP job `id` (tracker announce
     /// or web-seed block fetch). The engine uses this to route results.
     pub fn owns_http_job(&self, id: u64) -> bool {
-        self.trackers.iter().any(|t| t.http_job_id == id)
-            || self.webseed.in_flight.iter().any(|j| j.job_id == id)
+        id != 0
+            && (self.trackers.iter().any(|t| t.http_job_id == id)
+                || self.webseed.in_flight.iter().any(|j| j.job_id == id))
+    }
+
+    pub(crate) fn apply_http_result<H: Host>(
+        &mut self,
+        id: u64,
+        result: Result<Vec<u8>>,
+        ctx: &mut SessionCtx<'_, H>,
+    ) {
+        if self.webseed.in_flight.iter().any(|j| j.job_id == id) {
+            self.on_range_job_done(id, result, ctx);
+        } else {
+            self.on_http_job_done(id, result, ctx);
+        }
     }
 
     /// Apply a completed async HTTP tracker announce. The engine polls the
@@ -3840,6 +3879,21 @@ impl TorrentSession {
 
     // ---------- request pipeline ----------
 
+    // Reserve enough room to complete every active piece. A small cache
+    // must still allow one piece larger than the budget to make progress.
+    fn assembly_limit(&self, cache: &DiskCache) -> u32 {
+        (cache.budget() / u64::from(self.pieces.piece_length().max(1)))
+            .clamp(1, u64::from(u32::MAX)) as u32
+    }
+
+    pub(crate) fn assembly_bytes(&self) -> u64 {
+        self.assembling
+            .values()
+            .map(crate::piece::Assembly::buffered_bytes)
+            .sum::<u64>()
+            + self.webseed.data.capacity() as u64
+    }
+
     fn fill_pipeline<H: Host>(&mut self, conn: ConnId, ctx: &'_ mut SessionCtx<'_, H>) {
         let opts = PickOptions {
             endgame: false,
@@ -3850,15 +3904,17 @@ impl TorrentSession {
         let mut guard = 0u32;
         while guard < 512 {
             guard += 1;
-            let (pipe, _chunked, want) = {
+            if !ctx.cache.inflight_available() {
+                break;
+            }
+            let want = {
                 let peer = match self.peers.get(&conn) {
                     Some(p) => p,
                     None => return,
                 };
-                let pipe = peer.requests_in_flight;
-                let chunked = pipe >= peer.max_pipeline();
-                let want = peer.am_interested && !peer.peer_choking && !chunked;
-                (pipe, chunked, want)
+                peer.am_interested
+                    && !peer.peer_choking
+                    && peer.requests_in_flight < peer.max_pipeline()
             };
             if !want {
                 break;
@@ -3875,6 +3931,8 @@ impl TorrentSession {
                 match peer.current_piece.filter(|&p| {
                     !self.pieces.is_have(p)
                         && self.piece_priorities.get(p as usize).copied().unwrap_or(1) > 0
+                        && !self.verifying.contains(&p)
+                        && self.webseed.piece != Some(p)
                 }) {
                     Some(p) => p,
                     None => match Picker::pick_piece(
@@ -3951,10 +4009,12 @@ impl TorrentSession {
             if ctx.cache.tick_down_budget() < len as u64 {
                 break;
             }
-            // Mechanism 3: the global in-flight window is exhausted (the
-            // shared cache has more outstanding blocks than its byte budget
-            // can absorb). Hold off until blocks land and the disk IO flushes.
-            if !ctx.cache.inflight_available() {
+            if !self.pieces.is_in_flight(piece)
+                && self.pieces.active_count() >= self.assembly_limit(ctx.cache)
+            {
+                if let Some(p) = self.peers.get_mut(&conn) {
+                    p.current_piece = None;
+                }
                 break;
             }
             self.download_limit.consume(len as u64, ctx.now);
@@ -3971,7 +4031,6 @@ impl TorrentSession {
                     length: len,
                 });
             }
-            let _ = pipe;
         }
     }
 
@@ -4174,30 +4233,29 @@ impl TorrentSession {
             // resets (mechanism 2).
             p.requests_timed_out = 0;
         }
-        // Byte-exact accounting: only write previously-missing bytes.
-        // NOTE: `new_ranges` must be computed BEFORE `add` (the add merges
-        // the window into the tracker, after which nothing is "new").
-        let (new_ranges, newly) = {
-            let pb = self.piece_bytes.entry(index).or_default();
-            let ranges = pb.new_ranges(begin, begin + blen as u32);
-            let new_total = pb.add(begin, begin + blen as u32);
-            (ranges, new_total)
-        };
+        // Disconnected peers can leave partial pieces with no outstanding
+        // requests. Under pressure keep the most complete of those pieces.
+        if !self.assembling.contains_key(&index)
+            && self.assembling.len() >= self.assembly_limit(ctx.cache) as usize
+        {
+            if let Some((&old, _)) = self
+                .assembling
+                .iter()
+                .filter(|(p, _)| !self.pieces.is_in_flight(**p))
+                .min_by_key(|(_, a)| a.received.total())
+            {
+                self.assembling.remove(&old);
+                self.piece_suppliers.remove(&old);
+                self.pieces.reset_piece(old);
+            }
+        }
+        let assembly = self.assembling.entry(index).or_default();
+        let newly = assembly.insert(pi.len, begin, data)?;
         self.downloaded_bytes += blen as u64;
         if newly == 0 {
             // Fully duplicate / out-of-window: the bytes are discarded.
             self.discarded_bytes = self.discarded_bytes.saturating_add(blen as u64);
             return Ok(());
-        }
-        let entry = self
-            .assembling
-            .entry(index)
-            .or_insert_with(|| vec![0u8; pi.len as usize]);
-        for (s, e) in &new_ranges {
-            let src = (s - begin) as usize;
-            let dst = *s as usize;
-            let n = (e - s) as usize;
-            entry[dst..dst + n].copy_from_slice(&data[src..src + n]);
         }
         *self
             .piece_suppliers
@@ -4213,28 +4271,18 @@ impl TorrentSession {
         for b in first_block..=last_block {
             let b_begin = b * BLOCK_LEN;
             let b_len = core::cmp::min(BLOCK_LEN, pi.len - b_begin);
-            if self
-                .piece_bytes
-                .get(&index)
-                .map(|pb| pb.covers(b_begin, b_begin + b_len))
-                .unwrap_or(false)
-            {
+            if assembly.received.covers(b_begin, b_begin + b_len) {
                 self.pieces
                     .mark_block_received(index, b as u16, total_blocks);
             }
         }
         // Byte-exact completion: every byte present (not merely every
         // standard block slot "marked").
-        let complete = self
-            .piece_bytes
-            .get(&index)
-            .map(|pb| pb.total() >= pi.len as u64)
-            .unwrap_or(false);
-        if complete {
+        if assembly.received.total() == u64::from(pi.len) {
             if let Some(buf) = self.assembling.remove(&index) {
                 self.pieces.set_in_flight(index, true);
                 self.verifying.insert(index);
-                self.pending_verify.insert(index, buf);
+                self.pending_verify.insert(index, buf.into_bytes());
             }
         }
         Ok(())
@@ -4284,6 +4332,18 @@ impl TorrentSession {
         (ok, data)
     }
 
+    pub(crate) fn on_worker_verified<H: Host>(
+        &mut self,
+        generation: u64,
+        result: crate::verify::VerifyResult,
+        ctx: &mut SessionCtx<'_, H>,
+    ) -> Result<()> {
+        if self.verify_generation != generation {
+            return Ok(());
+        }
+        self.on_verified(result.piece, result.ok, result.data, ctx)
+    }
+
     /// Apply a verification outcome (from the pool or inline).
     pub fn on_verified<H: Host>(
         &mut self,
@@ -4295,7 +4355,8 @@ impl TorrentSession {
         if !self.verifying.remove(&piece) {
             return Ok(());
         }
-        if self.pieces.is_have(piece)
+        if !self.is_active()
+            || self.pieces.is_have(piece)
             || self
                 .piece_priorities
                 .get(piece as usize)
@@ -4304,16 +4365,17 @@ impl TorrentSession {
                 == 0
         {
             self.pieces.reset_piece(piece);
-            self.piece_bytes.remove(&piece);
+            self.assembling.remove(&piece);
             self.piece_suppliers.remove(&piece);
             return Ok(());
         }
         if ok {
             if let Err(error) = self.complete_piece_verified(piece, data, ctx) {
                 self.pieces.reset_piece(piece);
-                self.piece_bytes.remove(&piece);
+                self.assembling.remove(&piece);
                 self.piece_suppliers.remove(&piece);
                 self.status = SessionStatus::Failed;
+                self.cancel_transfers(ctx);
                 ctx.events.push(EngineEvent::Error {
                     code: 2,
                     detail: "piece_write_failed",
@@ -4337,10 +4399,12 @@ impl TorrentSession {
         // write to disk cache (piece may span files)
         let t = self.torrent.as_ref().ok_or(Error::NotFound)?;
         let abs = t.piece_abs_offset(index)?;
-        self.write_abs(ctx, abs, &buf)?;
+        let len = buf.len() as u64;
+        let sample = crate::crypto::Sha256::digest(&buf[..buf.len().min(4096)]);
+        self.write_abs(ctx, abs, buf)?;
         self.pieces.mark_piece_have(index);
         self.selected_have += 1;
-        self.verified_bytes += buf.len() as u64;
+        self.verified_bytes += len;
         self.monitor.record_verified(ctx.now);
         if let Some(suppliers) = self.piece_suppliers.remove(&index) {
             for (conn, bytes) in suppliers {
@@ -4349,18 +4413,13 @@ impl TorrentSession {
                 }
             }
         }
-        self.piece_bytes.remove(&index);
         self.assembling.remove(&index);
-        let conns: Vec<ConnId> = self.peers.keys().copied().collect();
-        for c in conns {
-            if let Some(p) = self.peers.get_mut(&c) {
-                if p.phase == PeerPhase::Ready {
-                    p.send(&Message::Have(index));
-                }
+        for p in self.peers.values_mut() {
+            if p.phase == PeerPhase::Ready {
+                p.send(&Message::Have(index));
             }
         }
-        self.receipt_book.record_range(abs, abs + buf.len() as u64);
-        let sample = crate::crypto::Sha256::digest(&buf[..buf.len().min(4096)]);
+        self.receipt_book.record_range(abs, abs + len);
         self.receipt_book.record_sample(abs, sample);
         ctx.events.push(EngineEvent::PieceVerified {
             info_hash: self.info_hash,
@@ -4387,7 +4446,6 @@ impl TorrentSession {
         ctx: &'_ mut SessionCtx<'_, H>,
     ) {
         self.pieces.reset_piece(index);
-        self.piece_bytes.remove(&index);
         self.assembling.remove(&index);
         self.monitor.record_hash_failure(index);
         self.scheduler.mark_suspicious(index);
@@ -4667,7 +4725,6 @@ impl TorrentSession {
         }
         self.pieces = pieces;
         self.assembling.clear();
-        self.piece_bytes.clear();
         self.piece_suppliers.clear();
         self.verified_bytes = verified_bytes;
         self.recompute_priorities();
@@ -4724,7 +4781,7 @@ impl TorrentSession {
         &mut self,
         ctx: &'_ mut SessionCtx<'_, H>,
         abs: u64,
-        data: &[u8],
+        data: Vec<u8>,
     ) -> Result<()> {
         let t = match &self.torrent {
             Some(t) => t,
@@ -4745,6 +4802,11 @@ impl TorrentSession {
                 // target verified (selected) pieces, so this is defensive.
                 None => return Err(Error::NotFound),
             };
+            if take == data.len() as u64 {
+                ctx.cache
+                    .write_page(ctx.host, disk, file_off, alloc::borrow::Cow::Owned(data))?;
+                return ctx.cache.flush_disk(ctx.host, disk);
+            }
             ctx.cache
                 .write(ctx.host, disk, file_off, &data[off..off + take as usize])?;
             ctx.cache.flush_disk(ctx.host, disk)?;
@@ -4838,17 +4900,10 @@ fn parse_udp_tracker_addr<F>(url: &[u8], resolve: F) -> Result<Vec<NetAddr>>
 where
     F: FnOnce(&str, u16) -> Result<Vec<NetAddr>>,
 {
-    let authority = core::str::from_utf8(url)
+    let (host, port) = core::str::from_utf8(url)
         .ok()
-        .and_then(|s| s.strip_prefix("udp://"))
-        .and_then(|s| s.split('/').next())
+        .and_then(tracker::udp_endpoint)
         .ok_or(Error::Tracker)?;
-    let (host, port) = authority.rsplit_once(':').ok_or(Error::Tracker)?;
-    let port = port.parse::<u16>().map_err(|_| Error::Tracker)?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
     if let Ok(ip) = host.parse::<core::net::IpAddr>() {
         return Ok(vec![match ip {
             core::net::IpAddr::V4(ip) => NetAddr::V4(ip.octets(), port),
@@ -5884,6 +5939,18 @@ mod tests {
             self.urls.push(String::from(url));
             self.next_job
         }
+        fn submit_range_get(
+            &mut self,
+            url: &str,
+            start: u64,
+            end: u64,
+            timeout: u64,
+        ) -> Result<u64> {
+            if self.done.len() >= 16 {
+                return Err(Error::WouldBlock);
+            }
+            Ok(self.http_get_range_async(url, start, end, timeout))
+        }
         fn http_take_done(&mut self) -> alloc::vec::Vec<(u64, Result<Vec<u8>>)> {
             core::mem::take(&mut self.done)
         }
@@ -6100,20 +6167,14 @@ mod tests {
         let mut s = session();
         s.status = SessionStatus::Downloading;
         s.web_seeds = vec![String::from("http://seed.example/base/")];
-        // Prime piece 0 (256 KiB → 16 blocks) for a direct block fetch.
-        s.webseed.piece = Some(0);
-        s.webseed.next_block = 0;
-        s.webseed.total_blocks = block_count_for(256 * 1024);
-        s.webseed.data = vec![0u8; 256 * 1024];
-        s.webseed.seed_fails = vec![0u32; 1];
         let mut host = AsyncHttpHost {
-            next_job: 0,
+            next_job: 16,
             urls: Vec::new(),
-            done: Vec::new(),
+            done: (1..=16).map(|id| (id, Ok(Vec::new()))).collect(),
         };
         let mut cache = crate::disk_cache::DiskCache::new(1024 * 1024);
         let mut events = Vec::new();
-        // Phase 1: drive_webseed fills the parallel window (never blocks).
+        // A saturated host must defer the same range without using tokens.
         {
             let mut ctx = SessionCtx {
                 host: &mut host,
@@ -6124,7 +6185,15 @@ mod tests {
                 dht: None,
                 events: &mut events,
             };
+            ctx.cache.set_tick_down_budget(u64::from(BLOCK_LEN) * 4);
             s.drive_webseed(&mut ctx);
+            assert_eq!(s.webseed.next_block, 0);
+            assert_eq!(s.webseed.seed_fails, [0]);
+            assert_eq!(s.assembly_bytes(), 0);
+            assert_eq!(ctx.cache.tick_down_budget(), u64::from(BLOCK_LEN) * 4);
+            assert_eq!(ctx.host.http_take_done().len(), 16);
+            s.drive_webseed(&mut ctx);
+            assert_eq!(ctx.cache.tick_down_budget(), 0);
         }
         let n = s.webseed.in_flight.len();
         assert_eq!(n, WebSeedState::MAX_INFLIGHT, "parallel window filled");
@@ -6136,7 +6205,7 @@ mod tests {
         // Phase 2: the worker returns every 16 KiB block.
         let jobs: Vec<u64> = s.webseed.in_flight.iter().map(|j| j.job_id).collect();
         let blen = BLOCK_LEN as usize;
-        for id in &jobs {
+        for id in jobs.iter().rev() {
             host.done.push((*id, Ok(vec![0x42u8; blen])));
         }
         let done = host.http_take_done();
@@ -6163,6 +6232,9 @@ mod tests {
             s.webseed.data[..n * blen].iter().all(|&b| b == 0x42),
             "block bytes applied"
         );
+        s.set_file_priority(0, FilePriority::Skip).unwrap();
+        assert_eq!(s.assembly_bytes(), 0);
+        assert!(!s.pieces.is_in_flight(0));
     }
 
     /// Regression: with MULTIPLE web seeds that all fail, the session must
@@ -6272,6 +6344,75 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
+    fn stale_verification_cannot_complete_a_reissued_piece() {
+        let new_session = || {
+            TorrentSession::from_torrent(
+                single_block_torrent(),
+                SessionConfig {
+                    use_default_trackers: false,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap()
+        };
+        let mut ctx = SessionCtx {
+            host: &mut crate::disk_cache::tests::MemHost::new(),
+            cache: &mut DiskCache::new(1 << 20),
+            peer_id: [7; 20],
+            port: 6881,
+            now: 1,
+            dht: None,
+            events: &mut Vec::new(),
+        };
+        let pool = crate::verify::VerifyPool::spawn(1);
+        let submit = |s: &mut TorrentSession, value| {
+            let job = s
+                .build_verify_job(0, vec![value; BLOCK_LEN as usize])
+                .0
+                .unwrap();
+            s.pieces.set_in_flight(0, true);
+            assert!(s.verifying.insert(0));
+            pool.submit_for(job, &mut s.verify_generation).unwrap();
+        };
+        for replace in [false, true] {
+            ctx.events.clear();
+            let mut s = new_session();
+            s.start(&mut ctx).unwrap();
+            submit(&mut s, 0xab);
+            if replace {
+                s.stop(&mut ctx).unwrap();
+                s = new_session();
+                s.start(&mut ctx).unwrap();
+            } else {
+                s.pause(&mut ctx);
+                assert!(!s.pieces.is_in_flight(0));
+                assert!(s.verifying.is_empty());
+                s.resume(&mut ctx);
+            }
+            // The valid result belongs to the old run. Only the new, corrupt
+            // piece should affect the current session, even with the same hash.
+            submit(&mut s, 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pool.buffered_bytes() != 0 {
+                assert!(std::time::Instant::now() < deadline);
+                if let Some((generation, result)) = pool.poll_tagged() {
+                    s.on_worker_verified(generation, result, &mut ctx).unwrap();
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            assert!(!s.pieces.is_have(0));
+            assert!(s.verifying.is_empty());
+            assert!(ctx
+                .events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::HashFailure { piece: 0, .. })));
+        }
+    }
+
+    #[test]
     fn cross_file_write_failure_preserves_dirty_tail_and_withholds_have() {
         let mut t = single_block_torrent();
         t.files[0].length = 13;
@@ -6361,7 +6502,7 @@ mod tests {
         assert_eq!(from_file.tracker_urls(), [first, second]);
         assert!(!from_file.add_tracker("http://extra.test"));
         let uri = alloc::format!(
-            "magnet:?xt=urn:btih:{}&tr={first}&tr={second}",
+            "magnet:?xt=urn:btih:{}&tr={first}&tr={second}&x.pe=127.0.0.1:1234",
             t.info_hash.to_hex()
         );
         let mut s =
@@ -6390,9 +6531,11 @@ mod tests {
         assert!(s.dht_started);
         s.enqueue_peer(peer, DiscoverySource::Dht, 1);
         s.attach_peer(1, peer, true, DiscoverySource::Dht, &mut ctx);
-        s.install_torrent(t, &mut ctx);
+        s.install_torrent(t, &mut ctx).unwrap();
         assert_eq!(s.tracker_urls(), [first, second]);
         assert!(!s.dht_started && s.peers.is_empty() && s.connect_queue.is_empty());
+        assert!(s.magnet_peers.is_empty());
+        s.enqueue_peer(peer, DiscoverySource::Libp2p, 1);
         s.enqueue_peer(peer, DiscoverySource::Pex, 1);
         assert!(s.connect_queue.is_empty());
         s.announce_to_tracker(&mut ctx, TrackerEvent::Started);
@@ -6484,6 +6627,51 @@ mod tests {
         s.on_data(conn, &seg, ctx);
         // We lack every piece and the seed has everything → interested.
         s.peers.get_mut(&conn).unwrap().am_interested = true;
+    }
+
+    #[test]
+    fn small_cache_reassigns_pieces_when_the_last_peer_disconnects() {
+        let mut torrent = test_torrent();
+        torrent.piece_length = 1 << 20;
+        torrent.files[0].length = 1 << 20;
+        torrent.files[1].length = (1 << 20) + 100;
+        torrent.total_size = (2 << 20) + 100;
+        let mut s = TorrentSession::from_torrent(
+            torrent,
+            SessionConfig {
+                request_pipeline: 2,
+                use_default_trackers: false,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        let mut ctx = SessionCtx {
+            host: &mut NoopHost,
+            cache: &mut DiskCache::new(1 << 20),
+            peer_id: [7; 20],
+            port: 6881,
+            now: 100_000,
+            dht: None,
+            events: &mut Vec::new(),
+        };
+        ctx.cache.set_tick_down_budget(u64::MAX);
+        s.start(&mut ctx).unwrap();
+        for (conn, piece) in [(1, 0), (2, 1), (3, 0)] {
+            attach_ready_seed(&mut s, conn, &mut ctx);
+            let peer = s.peers.get_mut(&conn).unwrap();
+            peer.have_all = false;
+            peer.have = crate::bitfield::Bitfield::new(3);
+            peer.have.set(piece);
+            s.fill_pipeline(conn, &mut ctx);
+            assert!(s.pieces.block_requested(piece, 0));
+            s.on_piece(conn, piece, 0, vec![1; BLOCK_LEN as usize], &mut ctx)
+                .unwrap();
+            assert_eq!(s.assembly_bytes(), u64::from(BLOCK_LEN));
+            s.on_disconnect(conn, &mut ctx);
+            assert_eq!(ctx.cache.inflight_blocks(), 0);
+            assert_eq!(s.pieces.active_count(), 0);
+        }
     }
 
     #[test]
@@ -6861,6 +7049,60 @@ mod tests {
     }
 
     #[test]
+    fn metadata_assembly_preserves_received_blocks_across_late_rejections() {
+        use crate::bencode::{bytes, dict, encode_to_vec, int};
+        let info = encode_to_vec(&dict(vec![
+            (b"length", int(1)),
+            (b"name", bytes("x")),
+            (b"piece length", int(16384)),
+            (b"pieces", bytes([1; 20])),
+            (b"extra", bytes(vec![2; 32768])),
+        ]));
+        let hash = InfoHash::v1(crate::crypto::Sha1::digest(&info));
+        let link = crate::magnet::Magnet::parse(&hash.to_typebit_uri()).unwrap();
+        let mut s = TorrentSession::from_magnet(
+            &link,
+            SessionConfig {
+                use_default_trackers: false,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        let mut ctx = SessionCtx {
+            host: &mut NoopHost,
+            cache: &mut DiskCache::new(1 << 20),
+            peer_id: [7; 20],
+            port: 6881,
+            now: 1,
+            dht: None,
+            events: &mut Vec::new(),
+        };
+        s.start(&mut ctx).unwrap();
+        let messages: Vec<_> = info
+            .chunks(16384)
+            .enumerate()
+            .map(|(i, data)| MetadataMsg::Data {
+                piece: i as u32,
+                total_size: info.len() as u32,
+                data: data.to_vec(),
+            })
+            .collect();
+        s.on_metadata_msg(1, messages[0].clone(), &mut ctx).unwrap();
+        s.on_metadata_msg(2, MetadataMsg::Reject { piece: 0 }, &mut ctx)
+            .unwrap();
+        assert_eq!(
+            s.metadata.as_ref().unwrap().requested.next_clear_from(0),
+            Some(1)
+        );
+        s.on_metadata_msg(2, messages[2].clone(), &mut ctx).unwrap();
+        assert!(s.torrent.is_none());
+        s.on_metadata_msg(1, messages[1].clone(), &mut ctx).unwrap();
+        assert_eq!(s.torrent.as_ref().unwrap().info_raw, info);
+        assert_eq!(s.status, SessionStatus::Downloading);
+    }
+
+    #[test]
     fn metadata_hash_failure_retries_then_fails() {
         // A lying peer that feeds corrupt metadata must not permanently
         // poison the magnet: the session retries (fresh fetch) up to the
@@ -6887,46 +7129,60 @@ mod tests {
             dht: None,
             events: &mut events,
         };
-        // Feed a full, wrong-hash metadata blob (1 piece of garbage).
-        s.metadata = Some(MetadataFetch {
-            size: 3,
-            pieces: {
-                let mut b = BTreeMap::new();
-                b.insert(0u32, vec![0xDE, 0xAD, 0xBE]);
-                b
-            },
-            requested: Bitfield::new(1),
-            outstanding: 0,
-        });
-        s.try_finalize_metadata(&mut ctx);
-        assert_eq!(s.metadata_hash_fails, 1, "one bad hash counts a failure");
-        assert!(
-            s.metadata.is_some(),
-            "session retries instead of failing on the first bad hash"
-        );
-        assert_eq!(s.status, SessionStatus::FetchingMetadata);
-
-        // Burn through the retry cap → terminal failure.
-        for _ in 0..MAX_METADATA_HASH_FAILS {
-            s.metadata = Some(MetadataFetch {
-                size: 3,
-                pieces: {
-                    let mut b = BTreeMap::new();
-                    b.insert(0u32, vec![0xDE, 0xAD, 0xBE]);
-                    b
-                },
-                requested: Bitfield::new(1),
-                outstanding: 0,
-            });
-            s.try_finalize_metadata(&mut ctx);
+        s.start(&mut ctx).unwrap();
+        for id in 1..=2 {
+            s.attach_peer(
+                id,
+                NetAddr::V4([192, 0, 2, id as u8], 6881),
+                true,
+                DiscoverySource::Tracker,
+                &mut ctx,
+            );
+            let peer = s.peers.get_mut(&id).unwrap();
+            peer.phase = PeerPhase::Ready;
+            peer.ext_metadata = Some(3);
+            peer.out.clear();
         }
-        assert_eq!(s.status, SessionStatus::Failed, "cap reached → fail");
+        for attempt in 0..MAX_METADATA_HASH_FAILS {
+            s.kick_metadata(&mut ctx);
+            let conn = 1 + attempt % 2;
+            let peer = s.peers.get_mut(&conn).unwrap();
+            assert_eq!(
+                core::mem::take(&mut peer.out),
+                Message::Extended {
+                    id: 3,
+                    payload: MetadataMsg::Request { piece: 0 }.encode(),
+                }
+                .encode()
+            );
+            s.on_metadata_msg(
+                conn,
+                MetadataMsg::Data {
+                    piece: 0,
+                    total_size: 3,
+                    data: vec![0xde, 0xad, 0xbe],
+                },
+                &mut ctx,
+            )
+            .unwrap();
+            assert_eq!(s.metadata_hash_fails, attempt + 1);
+        }
+        assert_eq!(s.status, SessionStatus::Failed);
         assert!(s.metadata.is_none());
-        assert!(
-            events
+        assert!(s.peers.is_empty());
+        assert_eq!(
+            ctx.events
                 .iter()
-                .any(|e| matches!(e, EngineEvent::MetadataFailed { .. })),
-            "failure surfaced"
+                .filter(|e| matches!(e, EngineEvent::MetadataFailed { .. }))
+                .count(),
+            1
+        );
+        s.start(&mut ctx).unwrap();
+        assert_eq!(s.status, SessionStatus::FetchingMetadata);
+        assert_eq!(s.metadata_hash_fails, 0);
+        assert_eq!(
+            s.metadata.as_ref().unwrap().requested.next_clear_from(0),
+            Some(0)
         );
     }
 }

@@ -27,13 +27,19 @@ class Https(http.server.BaseHTTPRequestHandler):
             self.send_response(302 if self.path.startswith('/redirect') else 206)
             self.end_headers()
             return
-        if self.path != '/dir/data.bin':
+        if self.path not in ('/dir/data.bin', '/oversized'):
             self.send_error(404)
             return
         self.send_response(200)
         self.send_header('Content-Length', str(len(PAYLOAD)))
         self.end_headers()
-        self.wfile.write(PAYLOAD)
+        try:
+            self.wfile.write(PAYLOAD)
+        except (BrokenPipeError, ConnectionResetError):
+            # Only the one-byte limit case deliberately stops curl mid-body.
+            if self.path != '/oversized':
+                raise
+            self.log_message('client cancelled the oversized response')
 
 
 class Ftp(socketserver.StreamRequestHandler):

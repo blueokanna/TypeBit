@@ -1,132 +1,73 @@
-# Engine API Reference
+# Engine API
 
-`typebit::Engine<H: Host>` is the whole surface you drive. The `std` feature
-ships [`StdHost`](https://docs.rs/typebit/latest/typebit/host_std/struct.StdHost.html);
-for anything else implement [`Host`](https://docs.rs/typebit/latest/typebit/trait.Host.html)
-(see [Implementing a Host](Implementing-a-Host)).
+[简体中文](Engine-API-zh-CN.md) · [Engine source](../../src/engine.rs) · [Host interface](Implementing-a-Host.md)
 
-## Construction
+`Engine<H: Host>` manages BitTorrent sessions. In the tables below, `hash` is a borrowed `InfoHash`. Use `cargo doc --locked --all-features --no-deps` to generate the full API reference for this checkout.
 
-| Signature | Notes |
+## Configuration
+
+`Engine::new(host, cfg)` takes ownership of the host and `EngineConfig`. The default advertised port is 6881. For inbound TCP, bind a listener before construction and pass the assigned port in `listen_port`. `StdHost::listen_tcp` registers the listener for polling. A custom host can submit accepted connections via `on_inbound_connection(conn, addr)`.
+
+| Settings | Defaults and behavior |
 |---|---|
-| `Engine::new(host, cfg) -> Engine<H>` | `cfg.proxy.is_some()` hardens the engine (no inbound/DHT/UDP/portmap, port 0). |
-| `EngineConfig::default()` | listen 6881, DHT on, cache 256 MiB, 512 max conns, 8 per IP, 30 s connect timeout. |
+| `dht_enabled`, `lsd_enabled`, `lsd_interval_ms` | BEP-5 and LAN discovery enabled, one LAN announcement per minute |
+| `proxy`, `port_mapping` | Both off. SOCKS5 mode rejects inbound peers and disables UDP, port mapping and libp2p. |
+| `global_max_connections`, `max_connections_per_ip`, `connect_timeout_ms` | 512 connections, 8 per IP, 30 seconds to connect |
+| `cache_bytes`, `verify_workers` | 256 MiB write budget. Zero workers selects automatic sizing under `std`. The core verifies inline under `no_std`. |
+| `global_download_limit_bps`, `global_upload_limit_bps` | Bytes per second. Zero means unlimited. |
+| `session`, `node_secret` | Per-task defaults and an optional 32-byte receipt signing seed. The engine generates a seed when omitted. |
 
-`EngineConfig` fields: `listen_port`, `cache_bytes`, `dht_enabled`,
-`global_upload_limit_bps`, `global_download_limit_bps`,
-`global_max_connections`, `max_connections_per_ip`, `port_mapping`,
-`verify_workers` (`0` = auto under `std`, inline under `no_std`), `proxy`,
-`connect_timeout_ms`, `session` (`SessionConfig` per-torrent defaults).
+## Sources and lifecycle
 
-## Adding content
-
-| Signature | Notes |
+| Method | Behavior |
 |---|---|
-| `add_torrent(data: &[u8], save_dir: &str) -> Result<InfoHash>` | parse + add a `.torrent` blob |
-| `add_torrent_obj(torrent: Torrent, save_dir: &str) -> Result<InfoHash>` | add a pre-parsed `Torrent` |
-| `add_magnet(uri: &str, save_dir: &str) -> Result<InfoHash>` | magnet; metadata fetched from peers |
-| `add_torrents_batch(&[(&[u8], &str)]) -> Vec<Result<InfoHash>>` | one failure never aborts the batch |
-| `add_magnets_batch(&[(&str, &str)]) -> Vec<Result<InfoHash>>` | same, for magnets |
-| `restore_torrent(hash, &TorrentState) -> Result<()>` | re-apply persisted state after re-adding |
-| `install_metadata(hash, info_raw: &[u8]) -> Result<()>` | persist pre-fetched info dict (magnet never re-fetches) |
-| `remove_torrent(hash) -> Result<()>` | stop + drop the session |
+| `add_torrent(data, save_dir)` / `add_torrent_obj(torrent, save_dir)` | Add `.torrent` bytes or a parsed `Torrent`. Successful additions return the full hash. |
+| `add_link(uri, save_dir)` | Add a TypeBit link, magnet or a supported wrapper around either. Direct files and Kubo use [separate adapters](Supported-Formats.md). |
+| `add_magnet(uri, save_dir)` | Accept an unwrapped `magnet:?` or `typebit://` link. |
+| `add_torrents_batch(items)` / `add_magnets_batch(items)` | Return one result per input, in order. |
+| `metainfo(hash)` / `install_metadata(hash, info_raw)` | Read parsed metadata or validate and install a cached `info` dictionary. Multi-piece v2 files need the piece layers from `restore_torrent`. |
+| `typebit_uri(hash)` | Export a hash-only link. Returns `NotFound` until metadata is available and `NotSupported` for a private torrent. |
+| `recheck(hash)` | Scan existing files synchronously and return the matching piece count. Retry after pending verification on `WouldBlock`. |
+| `start(hash)` / `pause(hash)` / `resume(hash)` | Start a session, release connections and pending verification on pause, or resume a paused session. |
+| `tick()` / `take_events()` | Advance network, storage and verification work. Drain the events even when `tick` returns an error. |
+| `session_status(hash)` | Return `FetchingMetadata`, `Downloading`, `Seeding`, `Paused`, `Stopped` or `Failed`. An unknown hash returns `None`. |
+| `remove_torrent(hash)` | Stop, sync and remove the task. On a storage error, correct the cause and retry removal. |
 
-## Lifecycle
+`InfoHash::v1` and `InfoHash::v2` accept 20 and 32 bytes respectively. `from_hex`, `to_hex`, `as_bytes`, `len`, `is_v1` and `is_v2` preserve that distinction. `full()` pads v1 with twelve trailing zeros. `InfoHash::to_typebit_uri()` formats a raw hash without checking the private flag.
 
-| Signature | Notes |
+## Provider discovery
+
+The `libp2p` feature exposes the [discovery API](../../src/engine/discovery.rs). `enable_libp2p(config)` requires a Tokio runtime with I/O and timers. `libp2p()` returns the active node for inspecting `peer_id`, `listeners`, `provider_count`, `is_tracking` and `is_providing`.
+
+Call `track_libp2p(hash)` per public task. An unresolved lookup discloses its hash. Publication requires a nonzero BitTorrent port, public metadata and at least one verified piece. The next tick suspends discovery for a paused task. `untrack_libp2p(hash)` removes its subscription. `disable_libp2p()` drops all subscriptions and closes the swarm. Remote records expire after ten minutes.
+
+## Controls and monitoring
+
+| Methods | Behavior |
 |---|---|
-| `start(hash) -> Result<()>` | begin announcing / connecting |
-| `pause(hash)` | pause the session |
-| `resume(hash)` | resume it |
-| `tick() -> Result<()>` | drive everything; call on a ~100–500 ms timer |
-| `stop_port_mapping()` | best-effort removal of the NAT mapping |
+| `set_hold_data`, `holding_data` | Delay payload requests while allowing discovery and metadata exchange. |
+| `set_file_priority`, `set_file_priorities`, `file_priority`, `file_priorities` | Use `Skip`, `Normal` or `High`. Batch updates release the hold. Unspecified trailing files default to `Normal`. |
+| `set_global_limits(down, up)`, `set_session_limits(hash, down, up)` | Change rate limits in bytes per second. |
+| `add_tracker`, `remove_tracker`, `trackers`, `active_trackers` | Manage public tracker URLs and count active entries across tasks. |
+| `progress`, `is_complete`, `downloaded`, `uploaded` | Completion uses selected pieces. Transfer counters measure payload bytes. |
+| `peer_snapshot`, `swarm_report`, `stats`, `torrent_count` | Inspect peer rates, discovery sources, failures, cache usage, `assembly_bytes`, `verification_bytes` and session count. |
+| `peer_id`, `dht`, `dht_external`, `lsd_stats`, `lsd_dht_promotions` | Inspect the BitTorrent identity, BEP-5 routing and LAN discovery. |
+| `port_mapping_status`, `stop_port_mapping` | Inspect or request removal of a NAT mapping. |
+| `node_public_key`, `export_receipt` | Obtain the receipt verification key and request a signed receipt for a verified byte range. |
 
-## Observability
+## Persistence and events
 
-| Signature | Notes |
-|---|---|
-| `progress(hash) -> f64` | 0.0 – 1.0, computed over *selected* pieces |
-| `downloaded(hash) -> u64` / `uploaded(hash) -> u64` | payload bytes |
-| `is_complete(hash) -> bool` | all selected pieces verified |
-| `peer_snapshot(hash) -> Vec<PeerSnapshot>` | per-peer phase/rates/flags |
-| `metainfo(hash) -> Option<&Torrent>` | parsed metainfo once known |
-| `stats() -> EngineStats` | cache + connection counters |
-| `active_trackers() -> usize` | live trackers across sessions |
-| `torrent_count() -> usize` | loaded sessions |
-| `peer_id() -> &[u8; 20]` | our peer id |
-| `dht() -> Option<&Dht>` | DHT handle (table stats, etc.) |
-| `dht_external() -> Option<([u8; 16], u16)>` | BEP-42 confirmed external address |
-| `take_events() -> Vec<EngineEvent>` | drain events (see below) |
-| `flush_cache()` | force the disk cache to disk |
+Call `flush_cache()` successfully before storing `save_state()`. Protect the signing seed in the snapshot. `load_state(&state, now)` restores DHT contacts and the receipt identity. Re-add each source and call `restore_torrent(hash, saved)` while stopped or paused. The engine restores verified pieces and fetches incomplete pieces again. See [Getting started](Getting-Started.md) for the full sequence.
 
-## Control
+`EngineEvent` is non-exhaustive. Include a wildcard arm when matching it. Network events include `PeerConnected`, `PeerBanned`, `TrackerAnnounced`, `PortMapping` and `DhtNodeCount`. Transfer events include `MetadataComplete`, `MetadataFailed`, `PieceVerified`, `HashFailure` and `TorrentComplete`.
 
-| Signature | Notes |
-|---|---|
-| `add_tracker(hash, url) -> Result<bool>` / `remove_tracker(hash, url) -> Result<bool>` | runtime tracker management |
-| `trackers(hash) -> Option<Vec<String>>` | current tracker list |
-| `set_file_priority(hash, file, FilePriority) -> Result<()>` | one file |
-| `set_file_priorities(hash, &[FilePriority]) -> Result<()>` | many at once |
-| `file_priority(hash, file) -> Option<FilePriority>` | current value |
-| `file_priorities(hash) -> Option<Vec<FilePriority>>` | all files |
-| `set_hold_data(hash, hold) -> Result<()>` | queue-only mode (nothing requested) |
-| `holding_data(hash) -> Option<bool>` | hold state |
-| `set_global_limits(down_bps, up_bps)` | engine-wide token buckets |
-| `set_session_limits(hash, down_bps, up_bps) -> Result<()>` | per-torrent |
+After a metadata hash mismatch, the session requests the first block again and rotates among available peers. Five consecutive mismatches close the connections and produce `MetadataFailed`. Calling `start` resets the retry count. If the bytes match the link hash but cannot be parsed as torrent metadata, `start` returns `Error::MetaInfo`. Check the source link in that case.
 
-`FilePriority` is `Skip | Normal | High` (`typebit::session::FilePriority`).
+`EngineEvent::Error` carries a code and detail string. For codes 2 and 3, use `session_status` to identify the failed task. An initial `start` can also return a host error directly. Check its result before entering the event loop.
 
-## Persistence
-
-| Signature | Notes |
-|---|---|
-| `save_state() -> SessionState` | verified pieces, partial blocks, priorities, limits, reputation, DHT nodes |
-| `load_state(&SessionState, now: u64)` | restore a previous session |
-
-Restore pattern:
-
-```rust
-let state = engine.save_state();
-// later, after re-adding the same torrents:
-engine.load_state(&state, 0);
-for t in &state.torrents {
-    if let Some(hash) = /* your lookup */ {
-        engine.restore_torrent(&hash, t)?;
-    }
-}
-```
-
-## Inbound connections
-
-The host hands completed inbound TCP connections to the engine:
-
-```rust
-engine.on_inbound_connection(conn, addr); // conn: ConnId from Host::tcp_connect
-```
-
-The engine owns the socket from then on. Proxy mode rejects inbound
-immediately.
-
-## EngineEvent
-
-`#[non_exhaustive]` — always match with a wildcard arm:
-
-- `PeerConnected { info_hash, addr, peer_id }`
-- `PieceVerified { info_hash, piece }`
-- `HashFailure { info_hash, piece }`
-- `TorrentComplete { info_hash }`
-- `MetadataComplete { info_hash }` / `MetadataFailed { info_hash }`
-- `TrackerAnnounced { info_hash, peers }`
-- `PeerBanned { info_hash, addr, reason }`
-- `PortMapping { phase, external_port }`
-- `DhtNodeCount(usize)`
-- `Error { code, detail }` — non-fatal degradation (`0` = UDP open failed, `1` = no DHT router resolvable)
-
-## InfoHash
-
-`typebit::InfoHash` (re-exported from `metainfo`):
-
-- `InfoHash::v1([u8; 20])` / `InfoHash::v2([u8; 32])`
-- `to_hex() -> String` / `from_hex(&str) -> Result<InfoHash>`
-- `as_bytes()`, `len()`, `is_v1()`, `is_v2()`, `full() -> [u8; 32]`
-- `Ord`/`Eq`/`Hash` — usable as a map key
+| `Error` code | Meaning | Recovery |
+|---|---|---|
+| 0 | UDP socket unavailable | TCP and HTTP trackers remain available. |
+| 1 | No DHT router resolved | Check the host resolver and router reachability. |
+| 2 | Piece write failed | Correct the storage problem and call `start` for the failed task. |
+| 3 | Selected file could not be opened | Check the path and access rights, then call `start`. Resolved metadata is retained. |
