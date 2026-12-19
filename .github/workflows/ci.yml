@@ -101,6 +101,9 @@ jobs:
   audit:
     name: audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write # rustsec/audit-check publishes a check even for informational warnings.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
