@@ -231,6 +231,14 @@ impl Peer {
     /// interested peers, but we'd never declare interest while choked).
     /// Send `Interested` as soon as their availability shows a wanted piece.
     pub fn should_be_interested(&self, our_have: &Bitfield, priorities: &[i64]) -> bool {
+        self.wants_pieces(our_have, priorities)
+    }
+
+    pub(crate) fn wants_pieces<P: Copy + Into<i64>>(
+        &self,
+        our_have: &Bitfield,
+        priorities: &[P],
+    ) -> bool {
         if self.have_none {
             return false;
         }
@@ -238,7 +246,7 @@ impl Peer {
             // Interested iff some SELECTED piece is still missing.
             let n = our_have.len().min(priorities.len() as u32);
             for p in 0..n {
-                if priorities[p as usize] > 0 && !our_have.get(p) {
+                if priorities[p as usize].into() > 0 && !our_have.get(p) {
                     return true;
                 }
             }
@@ -251,7 +259,7 @@ impl Peer {
             if p >= n {
                 break;
             }
-            if priorities.get(p as usize).copied().unwrap_or(1) > 0 && !our_have.get(p) {
+            if priorities.get(p as usize).map_or(1, |&p| p.into()) > 0 && !our_have.get(p) {
                 return true;
             }
             i = self.have.next_set_from(p + 1);

@@ -13,7 +13,7 @@
 | `dht_enabled`、`lsd_enabled`、`lsd_interval_ms` | 启用 BEP-5 和局域网发现，每分钟发送一次局域网公告 |
 | `proxy`、`port_mapping` | 默认均关闭。SOCKS5 模式拒绝入站连接，禁用 UDP、端口映射和 libp2p。 |
 | `global_max_connections`、`max_connections_per_ip`、`connect_timeout_ms` | 最多 512 个连接，每个 IP 最多 8 个，连接超时 30 秒 |
-| `cache_bytes`、`verify_workers` | 写缓存预算为 256 MiB。线程数为零时，`std` 自动选择工作线程数。`no_std` 在当前线程校验。 |
+| `cache_bytes`、`verify_workers` | 写缓存和共享分片额度各为 256 MiB，可额外处理一个超大分片。线程数为零时，`std` 自动选择工作线程数。`no_std` 在当前线程校验。 |
 | `global_download_limit_bps`、`global_upload_limit_bps` | 单位为字节每秒，零表示不限速。 |
 | `session`、`node_secret` | 单任务默认配置和可选的 32 字节回执签名种子。未提供时由引擎生成。 |
 
@@ -28,7 +28,7 @@
 | `metainfo(hash)` / `install_metadata(hash, info_raw)` | 读取已解析的元数据，或校验并载入缓存的 `info` 字典。含多个分片的 v2 文件需通过 `restore_torrent` 恢复分片哈希层。 |
 | `typebit_uri(hash)` | 导出仅含哈希的链接。元数据未就绪时返回 `NotFound`，私有种子返回 `NotSupported`。 |
 | `recheck(hash)` | 同步扫描本地文件，返回通过校验的分片数。收到 `WouldBlock` 时，待未完成的校验结束后重试。 |
-| `start(hash)` / `pause(hash)` / `resume(hash)` | 启动、暂停或恢复任务。暂停时释放连接，使待处理的校验结果失效。 |
+| `start(hash)` / `pause(hash)` / `resume(hash)` | 启动、暂停或恢复任务。暂停时释放连接和未完成的数据，恢复后保留已校验的分片。 |
 | `tick()` / `take_events()` | 推进网络、存储和校验操作。即使 `tick` 返回错误也应读取事件。 |
 | `session_status(hash)` | 返回 `FetchingMetadata`、`Downloading`、`Seeding`、`Paused`、`Stopped` 或 `Failed`。任务不存在时返回 `None`。 |
 | `remove_torrent(hash)` | 停止任务，同步文件后移除。遇到存储错误时，排除故障后可重试移除。 |

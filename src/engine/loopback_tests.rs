@@ -544,6 +544,100 @@ fn tracker_to_verified_tcp_transfer() {
 }
 
 #[test]
+#[ignore = "wall-clock and process memory measurement; run in release mode"]
+fn concurrent_large_pieces() {
+    const PIECE: u32 = 16 << 20;
+    const TASKS: usize = 4;
+    let mut host = StdHost::new();
+    let addr = host.listen_tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+    let _silent_udp = std::net::UdpSocket::bind(addr).unwrap();
+    let temp = TestDir::new(addr.port());
+    let seed_dir = temp.0.join("seed");
+    let output = temp.0.join("output");
+    std::fs::create_dir(&seed_dir).unwrap();
+    let mut cfg = EngineConfig {
+        cache_bytes: 4 << 20,
+        listen_port: 0,
+        dht_enabled: false,
+        lsd_enabled: false,
+        verify_workers: 1,
+        ..Default::default()
+    };
+    // Each connection uses at most a quarter of the shared request window.
+    cfg.session.request_pipeline = 64;
+    cfg.session.use_default_trackers = false;
+    cfg.session.leech.rechoke_interval_ms = 10;
+    let mut seed = Engine::new(host, cfg.clone());
+    seed.cfg.listen_port = addr.port();
+    let mut receiver = Engine::new(StdHost::new(), cfg);
+    let mut cases = Vec::new();
+    let chunk: Vec<_> = (0..64 * 1024).map(|n| (n % 251) as u8).collect();
+    for i in 0..TASKS {
+        let name = format!("payload-{i}");
+        let mut file = std::fs::File::create(seed_dir.join(&name)).unwrap();
+        let mut digest = Sha1::new();
+        for _ in 0..PIECE as usize / chunk.len() {
+            digest.update(&chunk);
+            file.write_all(&chunk).unwrap();
+        }
+        drop(file);
+        let info = dict(vec![
+            (b"name", bytes(name.as_str())),
+            (b"length", int(i64::from(PIECE))),
+            (b"pieces", bytes(digest.finalize())),
+            (b"piece length", int(i64::from(PIECE))),
+        ]);
+        let raw = encode_to_vec(&info);
+        let hash = seed
+            .add_torrent(
+                &encode_to_vec(&dict(vec![(b"info", info)])),
+                seed_dir.to_str().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(seed.recheck(&hash).unwrap(), 1);
+        seed.start(&hash).unwrap();
+        let uri = format!("{}?x.pe={addr}", hash.to_typebit_uri());
+        assert_eq!(receiver.add_link(&uri, output.to_str().unwrap()), Ok(hash));
+        receiver.install_metadata(&hash, &raw).unwrap();
+        receiver.start(&hash).unwrap();
+        cases.push((hash, name));
+    }
+    let start = Instant::now();
+    let mut peak_payload = 0;
+    let mut longest_tick = Duration::ZERO;
+    while cases.iter().any(|(hash, _)| !receiver.is_complete(hash)) {
+        assert!(
+            start.elapsed() < Duration::from_secs(90),
+            "concurrent transfer stalled"
+        );
+        seed.tick().unwrap();
+        let tick = Instant::now();
+        receiver.tick().unwrap();
+        longest_tick = longest_tick.max(tick.elapsed());
+        let stats = receiver.stats();
+        peak_payload = peak_payload.max(stats.assembly_bytes + stats.verification_bytes);
+        seed.take_events();
+        receiver.take_events();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let elapsed = start.elapsed();
+    receiver.flush_cache().unwrap();
+    let mut actual = vec![0; chunk.len()];
+    for (_, name) in cases {
+        let mut file = std::fs::File::open(output.join(name)).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), u64::from(PIECE));
+        for _ in 0..PIECE as usize / chunk.len() {
+            file.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, chunk);
+        }
+    }
+    println!(
+        "assembly_and_verify_MiB={:.2} complete={elapsed:?} max_download_tick={longest_tick:?}",
+        peak_payload as f64 / 1048576.0
+    );
+}
+
+#[test]
 #[ignore = "90-second public swarm observation with TYPEBIT_PUBLIC_TORRENT"]
 fn observe_public_swarm() {
     use std::io::{Seek, SeekFrom};

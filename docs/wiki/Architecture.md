@@ -84,7 +84,9 @@ The application drives `Engine::tick()` and consumes events with `take_events()`
 
 `Picker` uses file priorities, availability, scheduler scores and the peer bitfield. Global and per-session token buckets limit requests and outgoing traffic. The web seed scheduler reserves download credit once a request is accepted.
 
-`Assembly` stores incoming peer blocks by index and tracks byte ranges. Duplicate data cannot replace bytes already received. When the ranges cover the piece, the session hands a contiguous buffer to `verify_piece`, either inline or in `VerifyPool`. Each run has a separate identifier. Pausing or removing the task invalidates outstanding worker results.
+Before requesting a peer block or a Web Seed range, the session reserves space for the piece in the engine's shared budget. It holds that reservation until the result is applied or the work is cancelled. When the budget is full, a peer can continue an admitted piece it has. The engine reserves a separate slot for one piece larger than the budget. Pausing releases partial data, and two minutes without new bytes expires a stalled reservation.
+
+`Assembly` stores incoming blocks by index and tracks byte ranges. Duplicate data cannot replace bytes already received. Pieces at least 1 MiB long consolidate once block capacity reaches one eighth of the piece length. They pass that allocation to `verify_piece` or `VerifyPool` when complete. Each run has a separate identifier. Pausing or removing the task invalidates outstanding worker results.
 
 The session writes a verified piece before sending `Have`. A piece contained in one file can transfer its buffer to the write cache and then to the clean read cache. A v1 piece spanning files is written in separate ranges. A write failure withholds `Have` and fails the session. Call `flush_cache` before persisting a snapshot to synchronize the files with storage.
 

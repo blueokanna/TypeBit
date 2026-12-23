@@ -13,7 +13,7 @@
 | `dht_enabled`, `lsd_enabled`, `lsd_interval_ms` | BEP-5 and LAN discovery enabled, one LAN announcement per minute |
 | `proxy`, `port_mapping` | Both off. SOCKS5 mode rejects inbound peers and disables UDP, port mapping and libp2p. |
 | `global_max_connections`, `max_connections_per_ip`, `connect_timeout_ms` | 512 connections, 8 per IP, 30 seconds to connect |
-| `cache_bytes`, `verify_workers` | 256 MiB write budget. Zero workers selects automatic sizing under `std`. The core verifies inline under `no_std`. |
+| `cache_bytes`, `verify_workers` | 256 MiB each for write caching and shared piece reservations. One oversized piece can advance separately. Zero workers selects automatic sizing under `std`. The core verifies inline under `no_std`. |
 | `global_download_limit_bps`, `global_upload_limit_bps` | Bytes per second. Zero means unlimited. |
 | `session`, `node_secret` | Per-task defaults and an optional 32-byte receipt signing seed. The engine generates a seed when omitted. |
 
@@ -28,7 +28,7 @@
 | `metainfo(hash)` / `install_metadata(hash, info_raw)` | Read parsed metadata or validate and install a cached `info` dictionary. Multi-piece v2 files need the piece layers from `restore_torrent`. |
 | `typebit_uri(hash)` | Export a hash-only link. Returns `NotFound` until metadata is available and `NotSupported` for a private torrent. |
 | `recheck(hash)` | Scan existing files synchronously and return the matching piece count. Retry after pending verification on `WouldBlock`. |
-| `start(hash)` / `pause(hash)` / `resume(hash)` | Start a session, release connections and pending verification on pause, or resume a paused session. |
+| `start(hash)` / `pause(hash)` / `resume(hash)` | Start a session, release connections and incomplete data on pause, or resume a paused session. Verified pieces stay available after resuming. |
 | `tick()` / `take_events()` | Advance network, storage and verification work. Drain the events even when `tick` returns an error. |
 | `session_status(hash)` | Return `FetchingMetadata`, `Downloading`, `Seeding`, `Paused`, `Stopped` or `Failed`. An unknown hash returns `None`. |
 | `remove_torrent(hash)` | Stop, sync and remove the task. On a storage error, correct the cause and retry removal. |

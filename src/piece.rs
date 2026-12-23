@@ -112,7 +112,24 @@ impl PieceBytes {
 #[derive(Default)]
 pub(crate) struct Assembly {
     pub(crate) received: PieceBytes,
-    blocks: BTreeMap<u16, Vec<u8>>,
+    data: AssemblyData,
+}
+
+enum AssemblyData {
+    Blocks {
+        blocks: BTreeMap<u16, Vec<u8>>,
+        bytes: usize,
+    },
+    Contiguous(Vec<u8>),
+}
+
+impl Default for AssemblyData {
+    fn default() -> Self {
+        Self::Blocks {
+            blocks: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
 }
 
 impl Assembly {
@@ -129,35 +146,67 @@ impl Assembly {
         {
             return Err(crate::Error::Protocol);
         }
-        if start.is_multiple_of(BLOCK_LEN)
-            && end - start == BLOCK_LEN.min(len - start)
-            && !self.blocks.contains_key(&index)
-        {
-            self.blocks.insert(index, data);
-        } else {
-            self.received.for_missing(start, end, |mut pos, limit| {
-                while pos < limit {
-                    let base = pos / BLOCK_LEN * BLOCK_LEN;
-                    let block = self
-                        .blocks
-                        .entry((base / BLOCK_LEN) as u16)
-                        .or_insert_with(|| vec![0; BLOCK_LEN.min(len - base) as usize]);
-                    let next = limit.min(base + BLOCK_LEN);
-                    block[(pos - base) as usize..(next - base) as usize]
-                        .copy_from_slice(&data[(pos - start) as usize..(next - start) as usize]);
-                    pos = next;
+        match &mut self.data {
+            AssemblyData::Contiguous(buf) => {
+                self.received.for_missing(start, end, |s, e| {
+                    buf[s as usize..e as usize]
+                        .copy_from_slice(&data[(s - start) as usize..(e - start) as usize]);
+                });
+            }
+            AssemblyData::Blocks { blocks, bytes } => {
+                if start.is_multiple_of(BLOCK_LEN)
+                    && end - start == BLOCK_LEN.min(len - start)
+                    && !blocks.contains_key(&index)
+                {
+                    let data = data.into_boxed_slice().into_vec();
+                    *bytes += data.capacity();
+                    blocks.insert(index, data);
+                } else {
+                    self.received.for_missing(start, end, |mut pos, limit| {
+                        while pos < limit {
+                            let base = pos / BLOCK_LEN * BLOCK_LEN;
+                            let block =
+                                blocks.entry((base / BLOCK_LEN) as u16).or_insert_with(|| {
+                                    let block = vec![0; BLOCK_LEN.min(len - base) as usize];
+                                    *bytes += block.capacity();
+                                    block
+                                });
+                            let next = limit.min(base + BLOCK_LEN);
+                            block[(pos - base) as usize..(next - base) as usize].copy_from_slice(
+                                &data[(pos - start) as usize..(next - start) as usize],
+                            );
+                            pos = next;
+                        }
+                    });
                 }
-            });
+                // Consolidate large pieces while the sparse footprint is still
+                // small. This avoids a second piece-sized allocation at verification.
+                if len >= 1 << 20 && *bytes >= len as usize / 8 {
+                    let mut buf = vec![0; len as usize];
+                    for (block, data) in core::mem::take(blocks) {
+                        let start = usize::from(block) * BLOCK_LEN as usize;
+                        buf[start..start + data.len()].copy_from_slice(&data);
+                    }
+                    self.data = AssemblyData::Contiguous(buf);
+                }
+            }
         }
         Ok(self.received.add(start, end))
     }
 
     pub(crate) fn buffered_bytes(&self) -> u64 {
-        self.blocks.values().map(|b| b.capacity() as u64).sum()
+        match &self.data {
+            AssemblyData::Blocks { bytes, .. } => *bytes as u64,
+            AssemblyData::Contiguous(buf) => buf.capacity() as u64,
+        }
     }
 
     pub(crate) fn into_bytes(self) -> Vec<u8> {
-        let mut blocks = self.blocks.into_values();
+        let blocks = match self.data {
+            AssemblyData::Contiguous(buf) => return buf,
+            AssemblyData::Blocks { blocks, .. } => blocks,
+        };
+        let mut blocks = blocks.into_values();
         let mut data = blocks.next().unwrap_or_default();
         data.reserve_exact(self.received.total() as usize - data.len());
         for block in blocks {
@@ -235,10 +284,6 @@ impl PieceTracker {
     /// Whether a piece is in-flight (blocks requested).
     pub fn is_in_flight(&self, piece: u32) -> bool {
         self.in_flight.get(piece)
-    }
-
-    pub(crate) fn active_count(&self) -> u32 {
-        self.in_flight.count()
     }
 
     /// Set in-flight flag.
@@ -530,6 +575,31 @@ mod tests {
         let data = vec![9; BLOCK_LEN as usize];
         a.insert(len, len - BLOCK_LEN, data).unwrap();
         assert_eq!(a.buffered_bytes(), u64::from(BLOCK_LEN));
+    }
+
+    #[test]
+    fn dense_piece_reuses_its_buffer_at_completion() {
+        let mut assembly = Assembly::default();
+        let len = 2 << 20;
+        for offset in (0..len).step_by(BLOCK_LEN as usize).rev() {
+            assembly
+                .insert(
+                    len,
+                    offset,
+                    vec![(offset / BLOCK_LEN) as u8; BLOCK_LEN as usize],
+                )
+                .unwrap();
+        }
+        let AssemblyData::Contiguous(buf) = &assembly.data else {
+            panic!("piece was never consolidated")
+        };
+        let address = buf.as_ptr();
+        assert_eq!(assembly.buffered_bytes(), u64::from(len));
+        let payload = assembly.into_bytes();
+        assert_eq!(payload.as_ptr(), address);
+        for (i, block) in payload.chunks(BLOCK_LEN as usize).enumerate() {
+            assert!(block.iter().all(|&byte| byte == i as u8));
+        }
     }
 
     #[test]

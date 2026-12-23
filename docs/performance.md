@@ -1,5 +1,38 @@
 # Performance
 
+## Shared piece memory, 2026-12-23
+
+The baseline was `3d449c0`. Both checkouts used Rust 1.100.1, the release profile, default `simd` and `std` on Windows x86-64 with an Intel Core i7-11850H. The same [loopback fixtures](../src/engine/loopback_tests.rs) ran in alternating order.
+
+- `concurrent_large_pieces` starts four transfers into one receiver, each with a 16 MiB piece. It sets `cache_bytes` to 4 MiB and uses a 64-block request pipeline per connection. The listener supplies each transfer over TCP. Timing begins after setup and stops when all four pieces verify. The test then synchronizes the files and compares every byte.
+- `tracker_to_verified_tcp_transfer` transfers 32 MiB in 256 KiB pieces through the ordinary tracker and TCP path. Its setup and timing are described in the December 19 measurements below.
+
+The process peak working set includes both engines, allocator overhead, fixture setup and final file reads. The receiver also samples its assembly and verifier payload capacities after each tick in the concurrent test. This sample can miss temporary allocations inside a tick. The largest tick is recorded separately.
+
+Each fixture ran in two batches of six pairs. All 48 runs passed the final byte comparison. Values are medians with the observed minimum and maximum in parentheses. [Raw samples in execution order](loopback-2026-12-23.csv)
+
+| Fixture and metric | `3d449c0` | Updated engine |
+|---|---:|---:|
+| Concurrent, peak working set, MiB | 32.21 (30.47–33.88) | 27.78 (27.72–27.85) |
+| Concurrent, sampled receiver payload capacity, MiB | 15.90 (15.75–16.98) | 16.00 (16.00–16.00) |
+| Concurrent, completion, ms | 1159.10 (1136.81–1472.73) | 1155.29 (1125.64–1662.62) |
+| Concurrent, longest receiver tick per run, ms | 31.42 (26.00–73.26) | 27.22 (19.69–97.54) |
+| Tracker, peak working set, MiB | 75.49 (75.30–75.59) | 75.50 (75.38–75.59) |
+| Tracker, completion, ms | 576.82 (547.15–727.76) | 568.39 (542.29–720.66) |
+| Tracker, verified payload after first piece, MiB/s | 120.61 (79.11–134.58) | 125.39 (86.72–135.96) |
+| Tracker, longest receiver tick per run, ms | 2.05 (0.95–11.66) | 1.27 (0.98–22.97) |
+
+The concurrent fixture's process peak fell by 13.75% at the median and in all 12 pairs. Both builds sampled about 16 MiB in the receiver, and the baseline never sampled four full pieces at once. The shared-budget regression separately verifies that a second task cannot reserve bytes already admitted to the first. The concurrent fixture's completion medians varied from 1155.34 → 1292.51 ms in the first batch to 1196.19 → 1147.00 ms in the second. The updated build finished sooner in six pairs in each fixture across both batches. The slowest observed receiver tick increased in both fixtures. These measurements cover local TCP with libp2p disabled.
+
+Run each comparison command twice to reproduce the two batches.
+
+```sh
+git worktree add --detach ../TypeBit-3d449c0 3d449c0
+git diff 3d449c0 -- src/engine/loopback_tests.rs | git -C ../TypeBit-3d449c0 apply -
+python tests/loopback_comparison.py ../TypeBit-3d449c0 --case concurrent_large_pieces --pairs 6
+python tests/loopback_comparison.py ../TypeBit-3d449c0 --pairs 6
+```
+
 ## Paired loopback measurements, 2026-12-19
 
 The baseline was commit `e231d5e`. The working tree included sparse peer assembly, bounded verification and buffer reuse in the disk cache. Both checkouts used their own lockfiles, Rust 1.100.1, the release profile, default `simd` and `std` on Windows x86-64 with an Intel Core i7-11850H. The [transfer fixture](../src/engine/loopback_tests.rs) was identical in both checkouts. It started from a `.torrent` file with libp2p disabled, so the timings exclude metadata exchange and libp2p discovery.

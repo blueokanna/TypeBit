@@ -48,6 +48,26 @@ impl Picker {
         priorities: &[i64],
         opts: PickOptions,
     ) -> Option<u32> {
+        Self::pick_with_priorities(
+            tracker,
+            utilities,
+            availability,
+            peer_have,
+            peer_has_all,
+            priorities,
+            opts,
+        )
+    }
+
+    pub(crate) fn pick_with_priorities<P: Copy + Into<i64>>(
+        tracker: &PieceTracker,
+        utilities: &[i64],
+        availability: &[u32],
+        peer_have: &Bitfield,
+        peer_has_all: bool,
+        priorities: &[P],
+        opts: PickOptions,
+    ) -> Option<u32> {
         let n = tracker.piece_count();
         if opts.sequential {
             // Banded in-order pick: smallest (band, index) wins.
@@ -65,7 +85,7 @@ impl Picker {
                 if !peer_has_all && !peer_have.get(p) {
                     continue;
                 }
-                let prio = priorities.get(p as usize).copied().unwrap_or(1);
+                let prio = priorities.get(p as usize).map_or(1, |&p| p.into());
                 if prio <= 0 {
                     continue;
                 }
@@ -98,7 +118,7 @@ impl Picker {
             if !peer_has_all && !peer_have.get(p) {
                 continue;
             }
-            let prio = priorities.get(p as usize).copied().unwrap_or(1);
+            let prio = priorities.get(p as usize).map_or(1, |&p| p.into());
             if prio <= 0 {
                 continue; // piece belongs only to skipped files
             }

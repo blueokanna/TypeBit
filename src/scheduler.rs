@@ -112,14 +112,11 @@ pub struct Scheduler {
     piece_count: u32,
     cfg: SchedulerConfig,
     goal: ContentGoal,
-    /// U_task per piece.
-    task: Vec<i64>,
-    /// U_availability per piece (rarity score).
-    availability: Vec<i64>,
-    /// C_network per piece (locality cost).
-    cost: Vec<i64>,
-    /// R_integrity per piece (risk).
-    risk: Vec<i64>,
+    edge_pieces: u32,
+    /// Rarity scores for the prefix initialized by update_availability.
+    rarity: Vec<u32>,
+    /// Allocated only if a hash failure sets a risk flag.
+    risk: Option<crate::bitfield::Bitfield>,
     /// Combined utility per piece.
     utility: Vec<i64>,
     /// Download frontier (last piece index touched) for locality.
@@ -135,14 +132,12 @@ impl Scheduler {
             piece_count: torrent.piece_count(),
             cfg,
             goal,
-            task: vec![0; n],
-            availability: vec![0; n],
-            cost: vec![0; n],
-            risk: vec![0; n],
+            edge_pieces: Self::edge_pieces(torrent, cfg),
+            rarity: Vec::new(),
+            risk: None,
             utility: vec![0; n],
             frontier: -1,
         };
-        s.compute_task(torrent);
         s.recompute();
         s
     }
@@ -151,7 +146,6 @@ impl Scheduler {
     pub fn with_goal(torrent: &Torrent, goal: ContentGoal, cfg: SchedulerConfig) -> Self {
         let mut s = Scheduler::new(torrent, cfg);
         s.goal = goal;
-        s.compute_task(torrent);
         s.recompute();
         s
     }
@@ -161,72 +155,42 @@ impl Scheduler {
         self.goal
     }
 
-    fn compute_task(&mut self, torrent: &Torrent) {
-        let n = self.task.len();
-        if n == 0 {
-            return;
-        }
-        let pl = torrent.piece_length as u64;
+    fn edge_pieces(torrent: &Torrent, cfg: SchedulerConfig) -> u32 {
+        let pl = u64::from(torrent.piece_length.max(1));
         let total = torrent.total_size.max(1);
-        let edge = self.cfg.edge_bytes.min(total / 10).max(pl);
-        let edge_pieces = (edge / pl).min(n as u64) as usize;
-        let tail_start = n - edge_pieces;
-        match self.goal {
-            ContentGoal::Streaming => {
-                // head pieces: absolute top; tail pieces: high; middle:
-                // sequential from head (later middle = lower).
-                for (p, score) in self.task.iter_mut().enumerate() {
-                    *score = if p < edge_pieces {
-                        3000
-                    } else if p >= tail_start {
-                        2000
-                    } else {
-                        // sequential preference for smooth playback
-                        1000 - p as i64
-                    };
-                }
-            }
-            ContentGoal::Extract => {
-                self.task[..edge_pieces].fill(1500); // local file headers
-                self.task[edge_pieces..].fill(0);
-                self.task[tail_start..].fill(2000); // central directory takes precedence
-            }
-            ContentGoal::Load => {
-                self.task[..edge_pieces].fill(1500); // metadata / manifest / shards index
-                self.task[edge_pieces..].fill(0);
-            }
-            ContentGoal::Generic => self.task.fill(0),
-        }
+        let edge = cfg.edge_bytes.min(total / 10).max(pl);
+        (edge / pl).min(u64::from(torrent.piece_count())) as u32
     }
 
     /// Update per-piece availability counts (number of peers holding the
     /// piece). Rarity utility = (max − avail).
     pub fn update_availability(&mut self, availability: &[u32]) {
-        let n = self.availability.len().min(availability.len());
+        let n = (self.piece_count as usize).min(availability.len());
         let max_avail = availability.iter().copied().max().unwrap_or(0);
-        for (dst, &a) in self
-            .availability
-            .iter_mut()
-            .zip(availability.iter())
-            .take(n)
-        {
-            *dst = (max_avail as i64) - (a as i64);
+        if n > self.rarity.len() {
+            self.rarity.resize(n, 0);
+        }
+        for (dst, &a) in self.rarity[..n].iter_mut().zip(availability) {
+            *dst = max_avail - a;
         }
         self.recompute();
     }
 
     /// Mark a piece as touched by a suspicious peer (raises risk).
     pub fn mark_suspicious(&mut self, piece: u32) {
-        if let Some(r) = self.risk.get_mut(piece as usize) {
-            *r = 1;
-            self.recompute();
+        if piece < self.piece_count {
+            self.risk
+                .get_or_insert_with(|| crate::bitfield::Bitfield::new(self.piece_count))
+                .set(piece);
+            self.utility[piece as usize] = self.score(piece);
         }
     }
 
     /// Clear all risk flags.
     pub fn clear_risk(&mut self) {
-        self.risk.iter_mut().for_each(|r| *r = 0);
-        self.recompute();
+        if self.risk.take().is_some() {
+            self.recompute();
+        }
     }
 
     /// Set the download frontier (used for locality cost).
@@ -236,18 +200,34 @@ impl Scheduler {
     }
 
     fn recompute(&mut self) {
-        let n = self.task.len();
-        for p in 0..n {
-            // locality: distance from frontier (only meaningful for streaming)
-            let mut cost = 0i64;
-            if self.goal == ContentGoal::Streaming && self.frontier >= 0 {
-                cost = (self.frontier - p as i64).abs().min(4096);
-            }
-            self.cost[p] = cost;
-            self.utility[p] = self.cfg.alpha * self.task[p] + self.cfg.beta * self.availability[p]
-                - self.cfg.gamma * cost
-                - self.cfg.delta * self.risk[p];
+        for piece in 0..self.piece_count {
+            self.utility[piece as usize] = self.score(piece);
         }
+    }
+
+    fn score(&self, piece: u32) -> i64 {
+        let head = piece < self.edge_pieces;
+        let tail = piece >= self.piece_count - self.edge_pieces;
+        let task = match self.goal {
+            ContentGoal::Streaming if head => 3000,
+            ContentGoal::Streaming if tail => 2000,
+            ContentGoal::Streaming => 1000 - i64::from(piece),
+            ContentGoal::Extract if tail => 2000,
+            ContentGoal::Extract | ContentGoal::Load if head => 1500,
+            _ => 0,
+        };
+        let cost = if self.goal == ContentGoal::Streaming && self.frontier >= 0 {
+            self.frontier.abs_diff(i64::from(piece)).min(4096)
+        } else {
+            0
+        };
+        let rarity = self.rarity.get(piece as usize).copied().unwrap_or(0);
+        let risk = self.risk.as_ref().is_some_and(|flags| flags.get(piece));
+        let score = i128::from(self.cfg.alpha) * i128::from(task)
+            + i128::from(self.cfg.beta) * i128::from(rarity)
+            - i128::from(self.cfg.gamma) * i128::from(cost)
+            - i128::from(self.cfg.delta) * i128::from(risk);
+        score.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     /// Combined utility of a piece.

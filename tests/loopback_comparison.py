@@ -1,4 +1,4 @@
-"""Run the 32 MiB transfer fixture in alternating order in two checkouts."""
+"""Run release transfer fixtures in alternating order in two checkouts."""
 
 import argparse
 import json
@@ -9,7 +9,10 @@ import sys
 import tempfile
 
 
-CASE = 'engine::loopback_tests::tracker_to_verified_tcp_transfer'
+CASES = {
+    'tracker_to_verified_tcp_transfer': 'candidate=',
+    'concurrent_large_pieces': 'assembly_and_verify_MiB=',
+}
 
 
 def build(root):
@@ -55,8 +58,8 @@ def windows_peak(process):
         kernel.CloseHandle(handle)
 
 
-def measure(binary):
-    cmd = [binary, '--exact', CASE, '--ignored', '--nocapture']
+def measure(binary, case):
+    cmd = [binary, '--exact', f'engine::loopback_tests::{case}', '--ignored', '--nocapture']
     with tempfile.TemporaryFile() as out, subprocess.Popen(cmd, stdout=out) as process:
         if sys.platform == 'win32':
             peak = windows_peak(process)
@@ -66,7 +69,7 @@ def measure(binary):
             peak = usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
         out.seek(0)
         text = out.read().decode('utf-8', errors='replace')
-        timing = next((line for line in text.splitlines() if line.startswith('candidate=')), None)
+        timing = next((line for line in text.splitlines() if line.startswith(CASES[case])), None)
         if process.returncode or not timing or not peak:
             raise RuntimeError(f'Measurement failed for {binary}\n{text}')
         return f'peak_working_set_MiB={peak / 1048576:.2f} {timing}'
@@ -76,6 +79,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('baseline', type=Path, help='path to a checkout with the same fixture')
     parser.add_argument('--pairs', type=int, default=5)
+    parser.add_argument('--case', choices=CASES, default='tracker_to_verified_tcp_transfer')
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error('--pairs must be positive')
@@ -84,7 +88,7 @@ def main():
         parser.error('use separate build directories for the two checkouts')
     for i in range(args.pairs):
         for label in (reversed(builds) if i % 2 else builds):
-            print(f'round={i + 1} build={label} {measure(builds[label])}', flush=True)
+            print(f'round={i + 1} build={label} {measure(builds[label], args.case)}', flush=True)
 
 
 if __name__ == '__main__':

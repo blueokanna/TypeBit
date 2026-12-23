@@ -66,19 +66,23 @@ pub fn verify_piece(kind: HashKind, len: u32, data: &[u8], expect: &[u8]) -> boo
             if expect.len() != 32 {
                 return false;
             }
-            let blocks: Vec<[u8; 32]> = data
+            let blocks = data
                 .chunks(crate::consts::BLOCK_LEN as usize)
                 .map(crate::crypto::Sha256::digest)
                 .collect();
-            let width = match kind {
-                HashKind::Sha256PieceLayer(n) => n as usize,
-                _ => blocks.len().next_power_of_two(),
-            };
-            width.is_power_of_two()
-                && width >= blocks.len()
-                && crate::metainfo::padded_root(blocks, width, [0; 32]) == expect[..32]
+            matches_merkle(kind, blocks, expect)
         }
     }
+}
+
+pub(crate) fn matches_merkle(kind: HashKind, leaves: Vec<[u8; 32]>, expect: &[u8]) -> bool {
+    let width = match kind {
+        HashKind::Sha256PieceLayer(n) => n as usize,
+        _ => leaves.len().next_power_of_two(),
+    };
+    width.is_power_of_two()
+        && width >= leaves.len()
+        && crate::metainfo::padded_root(leaves, width, [0; 32]) == expect
 }
 
 // ---------------------------------------------------------------------------

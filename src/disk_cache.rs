@@ -5,6 +5,7 @@
 //! `no_std + alloc`, zero `unsafe`.
 
 use crate::error::{Error, Result};
+use crate::metainfo::InfoHash;
 use crate::platform::{DiskId, Host};
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -36,6 +37,12 @@ pub struct CacheStats {
 struct CleanPage {
     bytes: Box<[u8]>,
     last_access: u64,
+}
+
+#[derive(Debug)]
+struct PieceReservation {
+    bytes: u64,
+    last_progress: u64,
 }
 
 /// Write-back cache keyed by (disk handle, offset), plus a small bounded
@@ -72,6 +79,9 @@ pub struct DiskCache {
     inflight_blocks: usize,
     /// Global in-flight block cap: `budget / BLOCK_LEN`, floored at one.
     max_inflight_blocks: usize,
+    pieces: BTreeMap<(InfoHash, u32), PieceReservation>,
+    reserved_bytes: u64,
+    oversized_reserved: bool,
     /// Per-tick global download budget (bytes) — refilled once per engine
     /// tick from the engine's global download bucket and shared by every
     /// session's pipeline fill (see module docs).
@@ -101,10 +111,11 @@ impl DiskCache {
             lru_clock: 0,
             inflight_blocks: 0,
             // Global in-flight cap: budget / block size, floored at one.
-            max_inflight_blocks: core::cmp::max(
-                1,
-                (budget / crate::consts::BLOCK_LEN as u64) as usize,
-            ),
+            max_inflight_blocks: usize::try_from(budget / u64::from(crate::consts::BLOCK_LEN))
+                .unwrap_or(usize::MAX),
+            pieces: BTreeMap::new(),
+            reserved_bytes: 0,
+            oversized_reserved: false,
             tick_down_budget: u64::MAX,
             stats: CacheStats::default(),
         }
@@ -142,6 +153,70 @@ impl DiskCache {
     /// the peer disconnected).
     pub fn inflight_dec(&mut self) {
         self.inflight_blocks = self.inflight_blocks.saturating_sub(1);
+    }
+
+    pub(crate) fn can_reserve_piece(&self, len: u32) -> bool {
+        let bytes = u64::from(len);
+        if bytes > self.budget {
+            !self.oversized_reserved
+        } else {
+            bytes <= self.budget - self.reserved_bytes
+        }
+    }
+
+    pub(crate) fn reserve_piece(&mut self, hash: InfoHash, piece: u32, len: u32, now: u64) -> bool {
+        let key = (hash, piece);
+        if self.pieces.contains_key(&key) {
+            return true;
+        }
+        if !self.can_reserve_piece(len) {
+            return false;
+        }
+        let bytes = u64::from(len);
+        if bytes > self.budget {
+            self.oversized_reserved = true;
+        } else {
+            self.reserved_bytes += bytes;
+        }
+        self.pieces.insert(
+            key,
+            PieceReservation {
+                bytes,
+                last_progress: now,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn piece_reservations(
+        &self,
+        hash: InfoHash,
+    ) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.pieces
+            .range((hash, 0)..=(hash, u32::MAX))
+            .map(|((_, piece), entry)| (*piece, entry.last_progress))
+    }
+
+    pub(crate) fn touch_piece(&mut self, hash: InfoHash, piece: u32, now: u64) {
+        if let Some(entry) = self.pieces.get_mut(&(hash, piece)) {
+            entry.last_progress = now;
+        }
+    }
+
+    pub(crate) fn release_piece(&mut self, hash: InfoHash, piece: u32) {
+        if let Some(entry) = self.pieces.remove(&(hash, piece)) {
+            if entry.bytes > self.budget {
+                self.oversized_reserved = false;
+            } else {
+                self.reserved_bytes -= entry.bytes;
+            }
+        }
+    }
+
+    pub(crate) fn release_session(&mut self, hash: InfoHash) {
+        while let Some((&(_, piece), _)) = self.pieces.range((hash, 0)..=(hash, u32::MAX)).next() {
+            self.release_piece(hash, piece);
+        }
     }
 
     // -- shared per-tick global download budget -----------------------------
@@ -556,6 +631,22 @@ pub(crate) mod tests {
 
     fn file_of(host: &MemHost, id: DiskId) -> Vec<u8> {
         host.data(id).to_vec()
+    }
+
+    #[test]
+    fn shared_reservations_allow_only_one_oversized_piece() {
+        let mut cache = DiskCache::new(1 << 20);
+        let a = InfoHash::v1([1; 20]);
+        let b = InfoHash::v1([2; 20]);
+        assert!(cache.reserve_piece(a, 0, 1 << 20, 0));
+        assert!(cache.reserve_piece(a, 0, 1 << 20, 1));
+        assert!(!cache.reserve_piece(b, 0, 1, 1));
+        assert!(cache.reserve_piece(b, 1, 16 << 20, 1));
+        assert!(!cache.reserve_piece(a, 1, 16 << 20, 1));
+        cache.release_session(b);
+        assert!(cache.reserve_piece(a, 1, 16 << 20, 2));
+        cache.release_piece(a, 0);
+        assert!(cache.reserve_piece(b, 2, 1 << 20, 2));
     }
 
     #[test]

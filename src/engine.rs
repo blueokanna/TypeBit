@@ -137,7 +137,7 @@ pub struct EngineStats {
     pub cache_dirty_entries: usize,
     /// Payload capacity held by verification workers and their queues.
     pub verification_bytes: u64,
-    /// Capacity held by incomplete peer blocks and web seed data.
+    /// Payload capacity held by piece assembly and awaiting verifier submission.
     pub assembly_bytes: u64,
     /// Payload bytes received but discarded this session.
     pub discarded_bytes: u64,
