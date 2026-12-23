@@ -38,6 +38,7 @@ src/
   engine/discovery.rs   [libp2p] provider registration and lookup
   session.rs    TorrentSession: one torrent's state machine (peers, pieces,
                 trackers, web seeds, metadata fetch, choke passes)
+  session/requests.rs   in-flight block requests and peer deadlines
   wire.rs       peer-wire codec (BEP-6/9/10/11), bounded frames
   metainfo.rs   v1/v2/hybrid torrent parsing + piece layout/verification
   dht.rs        Kademlia routing table + KRPC + lookups + peer store
@@ -76,13 +77,15 @@ The application drives `Engine::tick()` and consumes events with `take_events()`
 2. Update port mappings and rate budgets. Process UDP datagrams, µTP connections, TCP peers, SOCKS5 handshakes and BEP-5 maintenance.
 3. Route completed HTTP jobs to their sessions. Rotate the starting session, process peer candidates and issue metadata, block and web seed requests. Flush outgoing peer messages.
 4. Collect verification results for the current run of each task. Submit newly assembled pieces to the bounded worker pool. Verify inline on `no_std` builds or when the pool rejects a job.
-5. Periodically flush the disk cache, announce eligible torrents on the LAN and report the DHT node count.
+5. Periodically flush the disk cache and announce eligible torrents on the LAN. Report the initial DHT node count and subsequent changes.
 
 `StdHost` runs tracker requests, web seed ranges and DNS queries on background workers. Synchronous host callbacks, disk operations and inline verification can extend a tick. See [resource limits](../../README.md#resource-limits) for the queue and memory budgets.
 
 ## Piece lifecycle
 
 `Picker` uses file priorities, availability, scheduler scores and the peer bitfield. Global and per-session token buckets limit requests and outgoing traffic. The web seed scheduler reserves download credit once a request is accepted.
+
+Each outstanding block has one request record. During endgame, duplicates share the block coordinates and length and keep individual issue times. Delivery or a priority change resolves the block's requests together. A timeout, rejection or disconnect releases the corresponding peer's slot. The block becomes requestable when its last outstanding request is released.
 
 Before requesting a peer block or a Web Seed range, the session reserves space for the piece in the engine's shared budget. It holds that reservation until the result is applied or the work is cancelled. When the budget is full, a peer can continue an admitted piece it has. The engine reserves a separate slot for one piece larger than the budget. Pausing releases partial data, and two minutes without new bytes expires a stalled reservation.
 

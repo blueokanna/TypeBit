@@ -353,12 +353,22 @@ impl PieceTracker {
         if piece >= self.piece_count || block >= total_blocks {
             return;
         }
+        self.clear_request(piece, block);
+    }
+
+    pub(crate) fn clear_request(&mut self, piece: u32, block: u16) {
         if let Some(entry) = self.requested.get_mut(&piece) {
             entry.clear(block as u32);
             if entry.count() == 0 {
                 self.requested.remove(&piece);
                 self.in_flight.clear(piece);
             }
+        }
+    }
+
+    pub(crate) fn clear_peer_requests(&mut self) {
+        for piece in core::mem::take(&mut self.requested).into_keys() {
+            self.in_flight.clear(piece);
         }
     }
 

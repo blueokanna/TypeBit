@@ -947,10 +947,27 @@ mod tests {
         let engine = unsafe { typebit_engine_new(&cbs, 6881, 1024 * 1024, 1) };
         assert!(!engine.is_null(), "engine_new failed");
 
-        // Three ticks produce three queued DHT node-count events.
-        for _ in 0..3 {
-            unsafe {
-                typebit_engine_tick(engine);
+        let data =
+            b"d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+        let mut hash = [0; 32];
+        let mut len = 0;
+        // Queue the initial DHT count followed by two storage errors.
+        unsafe {
+            assert_eq!(typebit_engine_tick(engine), FFI_OK);
+            assert_eq!(
+                typebit_engine_add_torrent(
+                    engine,
+                    data.as_ptr(),
+                    data.len(),
+                    c".".as_ptr(),
+                    hash.as_mut_ptr(),
+                    &mut len,
+                ),
+                FFI_OK
+            );
+            for _ in 0..2 {
+                assert_eq!(typebit_engine_pause(engine, hash.as_ptr(), len), FFI_OK);
+                assert_eq!(typebit_engine_resume(engine, hash.as_ptr(), len), FFI_ERR);
             }
         }
 
@@ -967,10 +984,10 @@ mod tests {
         assert_eq!(buf[0], 8, "first event must be DhtNodeCount");
         let n2 = unsafe { typebit_engine_take_event(engine, buf.as_mut_ptr(), buf.len()) };
         assert!(n2 > 0, "second event dropped by the queue bug");
-        assert_eq!(buf[0], 8);
+        assert_eq!(&buf[..2], &[11, 3]);
         let n3 = unsafe { typebit_engine_take_event(engine, buf.as_mut_ptr(), buf.len()) };
         assert!(n3 > 0, "third event dropped by the queue bug");
-        assert_eq!(buf[0], 8);
+        assert_eq!(&buf[..2], &[11, 3]);
         let n4 = unsafe { typebit_engine_take_event(engine, buf.as_mut_ptr(), buf.len()) };
         assert_eq!(n4, 0, "queue must be drained after all events");
 

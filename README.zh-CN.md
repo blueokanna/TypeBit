@@ -2,9 +2,9 @@
 
 [English](README.md) · [快速开始](docs/wiki/Getting-Started-zh-CN.md) · [引擎 API](docs/wiki/Engine-API-zh-CN.md) · [下载格式](docs/wiki/Supported-Formats.md) · [文档目录](docs/wiki/Home-zh-CN.md) · [许可证](LICENSE)
 
-TypeBit 是可嵌入应用的 Rust 下载引擎，支持 BitTorrent v1、v2 和混合种子的下载、校验与做种。`typebit://` 链接用完整的 info hash 标识种子。应用可通过独立的 libp2p 网络发现提供者，再用标准 BitTorrent 协议交换元数据和分片。
+TypeBit 是用于下载、校验与做种的 Rust 库，支持 BitTorrent v1、v2 和混合种子。`typebit://` 链接使用完整的 info hash。应用可启用 libp2p 发现提供者，并通过标准 BitTorrent 协议交换元数据和分片。
 
-应用负责驱动事件循环。`Engine<H>` 负责连接管理、文件选择、限速、分片校验和磁盘缓存。[`Host`](src/platform.rs) 提供网络、存储、时钟和随机数。核心要求 Rust 1.95 和 `alloc`。
+`Engine<H>` 管理传输状态。应用通过 `tick` 推进引擎，通过 `Host` 提供网络、存储、单调时钟和随机数。本文适用于 0.1.12，最低支持 Rust 1.95。[宿主接口](src/platform.rs)
 
 ## 构建选项
 
@@ -23,7 +23,9 @@ TypeBit 是可嵌入应用的 Rust 下载引擎，支持 BitTorrent v1、v2 和�
 typebit = { path = "../TypeBit", features = ["std"] }
 ```
 
-核心使用 NextJson 处理 JSON，使用 rustbinary 编解码二进制状态和回执，使用 tzcraft 处理时间，使用 Courierust 解析 HTTP 地址。`std` 引入 socket2、RecurseX 并启用 Courierust 客户端。`StdHost::new()` 默认使用系统 DNS。通过 `StdHost::with_resolver(resolver)` 指定共享的 RecurseX 解析器后，BEP-5 引导节点和 UDP Tracker 的域名仅由该解析器处理。HTTP 客户端与外部程序各自处理 DNS。libp2p、Tokio 及其传递依赖按需启用。
+NextJson 和 rustbinary 负责持久化数据编解码。Courierust 提供 HTTP 类型和 `std` 的 HTTP 客户端。依赖版本见 [Cargo 清单](Cargo.toml)。
+
+`StdHost` 默认使用系统 DNS。调用 `StdHost::with_resolver` 后，BEP-5 引导节点和 UDP Tracker 的域名由传入的 RecurseX 解析器处理。HTTP 客户端与外部程序各自处理 DNS。[宿主配置](docs/wiki/Implementing-a-Host-zh-CN.md)
 
 ## 下载来源
 
@@ -57,38 +59,35 @@ TypeBit 链接默认不追加内置 Tracker，仍使用链接和应用配置中�
 
 ## 分布式发现
 
-启用 `libp2p` 功能，在已开启 I/O 和计时器的 Tokio 运行时中调用 `enable_libp2p(DiscoveryConfig)`。驱动引擎期间需保持运行时可用。[三节点传输测试](src/engine/loopback_tests.rs) 在本机回环网络中验证了以下流程。
+启用 `libp2p` 功能，在已开启 I/O 和计时器的 Tokio 运行时中调用 `enable_libp2p(DiscoveryConfig)`。驱动引擎期间需保持运行时可用。
 
-1. **路由节点**使用 `engine::discovery::DiscoveryConfig::new(listen)` 创建独立的 TCP 监听端口。首个节点的引导列表可以为空。监听成功后将 `peer_id()` 和可达地址提供给其他节点。如需重启后沿用原 `PeerId`，单独保存 `identity`。
-2. **提供者**将路由节点的 `(PeerId, SocketAddr)` 写入 `bootstrap`。使用通配监听地址或端口映射时，通过 `external` 指定外部可达的 libp2p 地址。BitTorrent 监听端口也需在同一 IP 上可达。对运行中的公开任务调用 `track_libp2p(&hash)`。发布记录需要已校验的分片和非零 BitTorrent 端口。
-3. **接收端**配置路由节点，添加仅含哈希的链接，启动任务并调用 `track_libp2p(&hash)`。`/typebit/kad/1.0.0` 网络按完整二进制 info hash 查询提供者。引擎通过 Noise 确认节点身份，将连接对端 IP 与 Identify 报告的 BitTorrent 端口组合，随后发起标准握手。
+1. **路由节点**使用独立的 TCP 监听端口。首个节点的引导列表可以为空。向其他节点提供稳定的 `PeerId` 和可达地址。
+2. **提供者**将路由节点的 `(PeerId, SocketAddr)` 写入 `bootstrap`，对公开任务调用 `track_libp2p(&hash)`。发布记录需要已校验的分片和可达的 BitTorrent 端口。使用通配监听地址或端口映射时，通过 `external` 指定可达的 libp2p 地址。
+3. **接收端**使用相同的引导网络，添加仅含哈希的链接，启动任务并调用 `track_libp2p(&hash)`。引擎使用经 Noise 认证的连接对端 IP 和 Identify 报告的 BitTorrent 端口。
 
-该发现网络独立于 BEP-5 和 Kubo。Noise 保护发现连接，文件数据沿用 BitTorrent 传输和分片校验。代理模式下禁用 libp2p，已知私有种子无法注册。元数据返回前，查询操作已向网络披露哈希。私有内容应在启动发现前载入原始 `.torrent`。`untrack_libp2p` 停止本地查询和发布，远端记录在十分钟后过期。
+发现使用 `/typebit/kad/1.0.0`。Noise 保护发现连接，文件数据沿用 BitTorrent 传输和分片校验。代理模式禁用 libp2p，已知私有种子无法注册。查询尚未解析的链接会在判断私有标记前披露哈希。远端记录在十分钟后过期。[发现接口及生命周期](docs/wiki/Engine-API-zh-CN.md#提供者发现)
 
 ## 资源限制
 
 - `cache_bytes` 默认为 256 MiB，最低为 1 MiB。写缓存使用独立的额度，所有任务共同使用一份同等大小的分片组装与校验额度。超出额度的分片可额外处理一个。暂停会释放未完成的数据，连续两分钟未收到新数据的分片也会归还额度。
 - 对端和 Web Seed 共用分片组装逻辑。64 MiB 分片仅收到一个 16 KiB 块时，有效载荷缓冲区仍为 16 KiB。至少 1 MiB 的分片在稀疏缓冲区达到分片长度的八分之一时转为连续缓冲区，避免临到校验才分配整片副本。`recheck` 使用 64 KiB 读缓冲区流式校验本地文件。
-- 完整落在单个文件中的已校验分片可将缓冲区移入写缓存，再移入 1 MiB 的读缓存。`Engine::stats()` 分别报告 `assembly_bytes`、`verification_bytes` 和缓存用量。这些统计不含分配器开销、协议状态和进程的其他内存。
+- 完整落在单个文件中的已校验分片可将缓冲区移入写缓存，再移入 1 MiB 的读缓存。对端解码器在收到数据后分配缓冲区，直接读取帧并及时释放大缓冲区。每块使用一份请求记录，其中保存请求长度和各对端的发出时间。单对端请求无需单独分配列表。
+- 每次 `tick` 对每个已建立的对端连接最多执行 64 次读取，每次至多 16 KiB。单个入站协议帧上限为 4 MiB。BEP-9 元数据分块组装，总长度上限为 64 MiB。
+- `Engine::stats()` 分别报告组装缓冲区容量、校验缓冲区容量和磁盘缓存用量。进程内存还包含协议状态、元数据、套接字和分配器开销。
 - 校验池以工作线程数的两倍限制任务总量，覆盖排队、执行中和待领取的结果。缓冲区总预算取 `cache_bytes`，限制在 1–64 MiB。超出预算时引擎同步校验。直接调用 `VerifyPool::submit` 的代码应处理 `Result<(), VerifyJob>`，接管未入队的任务。
 - `StdHost` 按需启动最多四个 Web Seed 工作线程，最多保留 16 个未回收的 Range 请求，包含已完成但尚未领取的响应。队列满时延后提交，不扣减下载额度。磁盘操作和显式同步宿主调用在调用线程执行。
 
-## 接口变更
+## 接口与验证
 
-- Rust 调用方对 `DiscoverySource` 做穷举匹配时，需处理新增的 `Libp2p` 分支。`SwarmReport` 新增 `libp2p` 字段，读取旧报告时相关计数默认为零。恢复快照时，任务应处于停止或暂停状态。
-- C 调用方应检查 `typebit_engine_resume` 返回的任务失败或不存在错误。从 `typebit_engine_take_event` 收到 `FFI_BUFFER_TOO_SMALL`（−5）时，应扩大缓冲区后重试，原事件仍在队首。
-
-[在线 API 文档](https://docs.rs/typebit) 对应 crates.io 发布版。执行 `cargo doc --locked --all-features --no-deps` 可生成当前源码的 API 文档。
-
-## 验证
+Rust 签名、C 布局及快照格式与 0.1.11 兼容。`DhtNodeCount` 报告初始节点数及后续变化。`typebit_engine_take_event` 返回 `FFI_BUFFER_TOO_SMALL`（−5）时，扩大缓冲区后重试即可读取原事件。[引擎 API](docs/wiki/Engine-API-zh-CN.md) · [C ABI](docs/wiki/FFI-Binding-zh-CN.md)
 
 ```sh
 cargo test --locked --no-default-features
 cargo test --locked --all-features
 cargo clippy --locked --all-features --all-targets -- -D warnings
-cargo test --locked --release --features std --lib tracker_to_verified_tcp_transfer -- --ignored --nocapture
+cargo doc --locked --all-features --no-deps
 ```
 
-最后一条命令在回环网络中传输 32 MiB 数据，刷新缓存后逐字节核对文件。详见[性能测量方法](docs/performance.md)与[外部测试环境](docs/wiki/Supported-Formats.md)。外部客户端和公网测试需单独运行。
+性能报告包含回环负载、原始记录和复现命令。外部客户端互通测试需提供对应的可执行文件。[性能报告](docs/performance.md) · [互通测试](docs/wiki/Supported-Formats.md#reproduction)
 
 本项目采用 [PolyForm Perimeter License 1.0.0](LICENSE)。

@@ -31,7 +31,11 @@ TypeBit accepts base58btc CIDv0 and CIDv1 in base32, base58btc, base36 or hexade
 
 ## Direct files
 
-Supply an absolute curl executable path. The transfer streams into the caller's `Write` implementation. Set `UrlSource::expected` to verify the expected length and digest. Commit the output after `download_to` succeeds. HTTPS uses curl's trust store or the CA bundle selected by `CURL_CA_BUNDLE`. Windows tests used curl 8.13.0 with Schannel. A wrapper must decode to a supported URI. A vendor login or file-listing page requires a separate service integration.
+Supply an absolute curl executable path. The transfer streams into the caller's `Write` implementation. Set `UrlSource::expected` to verify the expected length and digest. Commit the output after `download_to` succeeds. HTTPS uses curl's trust store or the CA bundle selected by `CURL_CA_BUNDLE`. A wrapper must decode to a supported URI. A vendor login or file-listing page requires a separate service integration.
+
+## Windows interoperability in 0.1.12
+
+On December 23, 2026, five local interoperability tests passed with qBittorrent 5.2.4 and Transmission 4.1.5. They covered v1, v2, hybrid torrents, magnet links and µTP. The direct transfer tests passed with curl 8.23.0, including HTTP, HTTPS, passive FTP and wrapped links. Kubo 0.43.1 passed the local DHT, UnixFS, IPNS and CAR tests, including retrieval from a second provider after the original seed stopped.
 
 ## Reproduction
 

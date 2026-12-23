@@ -30,6 +30,9 @@ use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
+mod requests;
+use requests::{Block, BlockRequests};
+
 /// How often a session re-issues its DHT `get_peers` lookup while running.
 /// `get_peers` is idempotent (it never duplicates an active lookup), so a
 /// lookup pruned early — e.g. started before the bootstrap populated the
@@ -554,12 +557,7 @@ pub struct TorrentSession {
     pub scheduler: Scheduler,
     /// Peers by connection id.
     pub peers: BTreeMap<ConnId, Peer>,
-    /// Blocks → requesting peers (endgame cancels).
-    requested_by: BTreeMap<(u32, u16), Vec<ConnId>>,
-    /// When each block request was issued (ms) — the mechanism-2 timeout
-    /// clock. A (piece, block) whose age exceeds `request_timeout_ms` is
-    /// released and re-issued to a healthier peer.
-    requested_at: BTreeMap<(u32, u16), u64>,
+    requests: BlockRequests,
     /// Per-piece peer availability counts.
     pub availability: Vec<u32>,
     /// Sparse piece buffers, indexed by piece and then by standard block.
@@ -752,8 +750,7 @@ impl TorrentSession {
             pieces: PieceTracker::new(piece_count, torrent.piece_length),
             scheduler,
             peers: BTreeMap::new(),
-            requested_by: BTreeMap::new(),
-            requested_at: BTreeMap::new(),
+            requests: BlockRequests::default(),
             availability: vec![0; piece_count as usize],
             assembling: BTreeMap::new(),
             files: Vec::new(),
@@ -855,8 +852,7 @@ impl TorrentSession {
             pieces,
             scheduler,
             peers: BTreeMap::new(),
-            requested_by: BTreeMap::new(),
-            requested_at: BTreeMap::new(),
+            requests: BlockRequests::default(),
             availability: Vec::new(),
             assembling: BTreeMap::new(),
             files: Vec::new(),
@@ -1009,9 +1005,15 @@ impl TorrentSession {
         self.cancel_verification();
         self.abort_webseed_piece();
         self.connect_queue.clear();
-        for conn in self.peers.keys().copied().collect::<Vec<_>>() {
-            self.drop_peer(conn, FailureCategory::Closed, ctx);
+        while let Some((&conn, _)) = self.peers.first_key_value() {
+            self.record_peer_failure(conn, FailureCategory::Closed, ctx.now);
+            ctx.host.tcp_close(conn);
+            self.peers.remove(&conn);
         }
+        ctx.cache.release_requests(self.requests.clear());
+        self.pieces.clear_peer_requests();
+        self.clear_metadata_requests();
+        self.recompute_availability();
         for piece in core::mem::take(&mut self.assembling).into_keys() {
             self.pieces.reset_piece(piece);
         }
@@ -1426,46 +1428,53 @@ impl TorrentSession {
             self.pieces.reset_piece(piece);
             false
         });
-        let to_cancel: Vec<(u32, u16)> = self
-            .requested_by
+        let to_cancel: Vec<_> = self
+            .requests
             .keys()
             .copied()
             .filter(|(p, _)| self.piece_priorities.get(*p as usize).copied().unwrap_or(1) == 0)
             .collect();
-        self.cancel_block_requests(to_cancel, ctx);
+        for block in to_cancel {
+            self.finish_block_requests(block, None, ctx.cache);
+        }
     }
 
-    fn cancel_block_requests<H: Host>(
+    fn finish_block_requests(
         &mut self,
-        to_cancel: Vec<(u32, u16)>,
-        ctx: &mut SessionCtx<'_, H>,
+        block: Block,
+        delivered_by: Option<ConnId>,
+        cache: &mut DiskCache,
     ) {
-        for (piece, block) in to_cancel {
-            let Some(reqs) = self.requested_by.remove(&(piece, block)) else {
-                continue;
-            };
-            let begin = (block as u32) * BLOCK_LEN;
-            let len = self
-                .torrent
-                .as_ref()
-                .and_then(|t| t.piece_info(piece).ok())
-                .map(|pi| core::cmp::min(BLOCK_LEN, pi.len - begin))
-                .unwrap_or(BLOCK_LEN);
-            for c in reqs {
-                if let Some(p) = self.peers.get_mut(&c) {
-                    p.send(&Message::Cancel {
-                        index: piece,
-                        begin,
-                        length: len,
-                    });
-                    p.requests_in_flight = p.requests_in_flight.saturating_sub(1);
-                }
-                // Each resolved request returns one global in-flight slot.
-                ctx.cache.inflight_dec();
+        let Some(request) = self.requests.remove_block(block) else {
+            return;
+        };
+        let cancel = Self::cancel_message(block, request.length);
+        for conn in request.into_peers() {
+            self.release_request_slot(conn, cache, (Some(conn) != delivered_by).then_some(&cancel));
+        }
+        self.pieces.clear_request(block.0, block.1);
+    }
+
+    fn release_request_slot(
+        &mut self,
+        conn: ConnId,
+        cache: &mut DiskCache,
+        cancel: Option<&Message>,
+    ) {
+        cache.inflight_dec();
+        if let Some(peer) = self.peers.get_mut(&conn) {
+            peer.requests_in_flight = peer.requests_in_flight.saturating_sub(1);
+            if let Some(cancel) = cancel {
+                peer.send(cancel);
             }
-            self.requested_at.remove(&(piece, block));
-            let bc = self.block_count(piece);
-            self.pieces.clear_block_requested(piece, block, bc);
+        }
+    }
+
+    fn cancel_message((piece, block): Block, length: u32) -> Message {
+        Message::Cancel {
+            index: piece,
+            begin: u32::from(block) * BLOCK_LEN,
+            length,
         }
     }
 
@@ -1484,12 +1493,14 @@ impl TorrentSession {
             if self.webseed.piece == Some(piece) {
                 self.abort_webseed_piece();
             }
-            let requests = self
-                .requested_by
+            let requests: Vec<_> = self
+                .requests
                 .range((piece, 0)..=(piece, u16::MAX))
                 .map(|(&k, _)| k)
                 .collect();
-            self.cancel_block_requests(requests, ctx);
+            for block in requests {
+                self.finish_block_requests(block, None, ctx.cache);
+            }
             self.assembling.remove(&piece);
             self.piece_suppliers.remove(&piece);
             self.pieces.reset_piece(piece);
@@ -2458,27 +2469,15 @@ impl TorrentSession {
     }
 
     fn release_peer<H: Host>(&mut self, conn: ConnId, ctx: &mut SessionCtx<'_, H>) {
-        if let Some(_p) = self.peers.remove(&conn) {
-            // release requested blocks (borrow-safe two-phase): every
-            // outstanding request on the dead connection frees one global
-            // in-flight slot (mechanism 3).
-            let mut to_clear: Vec<(u32, u16)> = Vec::new();
-            for ((piece, block), reqs) in self.requested_by.iter_mut() {
-                if let Some(pos) = reqs.iter().position(|c| *c == conn) {
-                    reqs.remove(pos);
-                    ctx.cache.inflight_dec();
-                    if reqs.is_empty() {
-                        to_clear.push((*piece, *block));
-                    }
-                }
-            }
-            self.requested_by.retain(|_, v| !v.is_empty());
-            for (piece, block) in to_clear {
-                self.requested_at.remove(&(piece, block));
-                let bc = self.block_count(piece);
-                self.pieces.clear_block_requested(piece, block, bc);
-            }
+        if self.peers.remove(&conn).is_none() {
+            return;
         }
+        self.requests.remove_peer(conn, |(piece, block), empty| {
+            ctx.cache.inflight_dec();
+            if empty {
+                self.pieces.clear_request(piece, block);
+            }
+        });
         if self.torrent.is_none() {
             self.clear_metadata_requests();
         }
@@ -2565,25 +2564,45 @@ impl TorrentSession {
                 }
             }
             Message::Have(piece) => {
-                if let Some(peer) = self.peers.get_mut(&conn) {
-                    if piece >= peer.have.len() {
-                        if self.torrent.is_some()
-                            || peer.pending_bitfield
-                            || piece >= crate::metainfo::MAX_PIECES
-                        {
-                            return Err(Error::Protocol);
-                        }
-                        peer.have.resize_preserving_set(piece + 1)?;
+                let Some(peer) = self.peers.get_mut(&conn) else {
+                    return Ok(());
+                };
+                if piece >= peer.have.len() {
+                    if self.torrent.is_some()
+                        || peer.pending_bitfield
+                        || piece >= crate::metainfo::MAX_PIECES
+                    {
+                        return Err(Error::Protocol);
                     }
-                    if peer.have.get(piece) || peer.have_all {
-                        return Ok(());
-                    }
-                    peer.have.set(piece);
-                    peer.have_none = false;
-                    peer.is_seed = peer.have_all || (self.torrent.is_some() && peer.have.all_set());
+                    peer.have.resize_preserving_set(piece + 1)?;
                 }
-                self.recompute_availability();
-                self.sync_interest(conn);
+                if peer.have.get(piece) || peer.have_all {
+                    return Ok(());
+                }
+                let was_empty = peer.have_none;
+                peer.have.set(piece);
+                peer.have_none = false;
+                peer.is_seed = self.torrent.is_some() && peer.have.all_set();
+                if !was_empty
+                    && peer.phase == PeerPhase::Ready
+                    && !peer.am_interested
+                    && !self.pieces.is_have(piece)
+                    && self
+                        .piece_priorities
+                        .get(piece as usize)
+                        .is_some_and(|&priority| priority > 0)
+                {
+                    peer.am_interested = true;
+                    peer.send(&Message::Interested);
+                }
+                if let Some(available) = self.availability.get_mut(piece as usize) {
+                    *available = available.saturating_add(1);
+                    self.scheduler
+                        .piece_became_available(piece, &self.availability);
+                }
+                if was_empty {
+                    self.sync_interest(conn);
+                }
             }
             Message::Bitfield(b) => {
                 // A magnet may receive the seed's bitfield before its info dictionary.
@@ -2692,17 +2711,15 @@ impl TorrentSession {
             Message::Extended { id, payload } => {
                 self.on_extended(conn, id, payload, ctx)?;
             }
-            Message::Suggest(piece) | Message::AllowedFast(piece) => {
-                if let Some(peer) = self.peers.get_mut(&conn) {
-                    if piece < peer.have.len() {
-                        peer.have.set(piece);
-                    }
-                }
+            // Fast-extension hints do not establish piece availability.
+            Message::Suggest(_) | Message::AllowedFast(_) | Message::KeepAlive => {}
+            Message::Reject {
+                index,
+                begin,
+                length,
+            } => {
+                self.release_rejected_request(conn, index, begin, length, ctx.cache);
             }
-            Message::Reject { index, begin, .. } => {
-                self.release_rejected_request(conn, index, begin, ctx)?
-            }
-            Message::KeepAlive => {}
         }
         Ok(())
     }
@@ -2763,11 +2780,6 @@ impl TorrentSession {
                 peer.ext = Some(ext.clone());
                 peer.ext_metadata = ext.m.get("ut_metadata").copied().filter(|id| *id != 0);
                 peer.ext_pex = ext.m.get("ut_pex").copied().filter(|id| *id != 0);
-                if let Some(ms) = ext.metadata_size {
-                    let legit_cap = crate::consts::MAX_METADATA_SIZE as usize;
-                    let cap = (ms as usize).min(legit_cap).max(peer.msgs.max_frame());
-                    peer.msgs.set_max_frame(cap);
-                }
                 // Race a bounded number of peers until the metadata size is known.
                 if let (Some(id), Some(m)) = (peer.ext_metadata, self.metadata.as_mut()) {
                     if m.size == 0 && m.outstanding < MAX_METADATA_REQUESTS {
@@ -4003,10 +4015,10 @@ impl TorrentSession {
                         }
                         None if self.endgame => {
                             let Some((&(piece, _), _)) =
-                                self.requested_by.iter().find(|((piece, _), owners)| {
+                                self.requests.iter().find(|((piece, _), owners)| {
                                     self.piece_priorities[*piece as usize] > 0
                                         && (peer.have_all || peer.have.get(*piece))
-                                        && !owners.contains(&conn)
+                                        && !owners.contains(conn)
                                 })
                             else {
                                 return;
@@ -4035,9 +4047,9 @@ impl TorrentSession {
                 if !self.endgame {
                     return None;
                 }
-                self.requested_by
+                self.requests
                     .range((piece, 0)..=(piece, u16::MAX))
-                    .find(|(_, owners)| !owners.contains(&conn))
+                    .find(|(_, owners)| !owners.contains(conn))
                     .map(|(key, _)| key.1)
             });
             let b = match block {
@@ -4090,8 +4102,7 @@ impl TorrentSession {
             self.download_limit.consume(len as u64, ctx.now);
             ctx.cache.tick_down_consume(len as u64);
             self.pieces.mark_block_requested(piece, b, total_blocks);
-            self.requested_by.entry((piece, b)).or_default().push(conn);
-            self.requested_at.entry((piece, b)).or_insert(ctx.now);
+            self.requests.insert((piece, b), conn, len, ctx.now);
             ctx.cache.inflight_inc();
             if let Some(p) = self.peers.get_mut(&conn) {
                 p.requests_in_flight += 1;
@@ -4107,10 +4118,9 @@ impl TorrentSession {
     /// Mechanism 2 — per-request timeout, release and reassign, with
     /// punishment for repeat offenders.
     ///
-    /// A block request left unanswered for `request_timeout_ms` is released:
-    /// the block returns to the pool of pickable blocks, every peer that had
-    /// it outstanding is sent a `Cancel` (best effort) and its pipeline slot
-    /// is freed, and one global in-flight slot is returned. Each timeout is
+    /// Cancel each unanswered request after its pipeline-adjusted timeout
+    /// and free the peer and global slots. A block becomes pickable again
+    /// when its last request expires. Each timeout is
     /// counted against the peer; a peer that times out
     /// `max_request_timeouts` times **consecutively** (i.e. without ever
     /// delivering a block in between) is disconnected and blacklisted —
@@ -4119,9 +4129,6 @@ impl TorrentSession {
     fn sweep_request_timeouts<H: Host>(&mut self, ctx: &'_ mut SessionCtx<'_, H>) {
         let now = ctx.now;
         let max_timeouts = self.cfg.max_request_timeouts.max(1);
-        if self.requested_at.is_empty() {
-            return;
-        }
         // Per-request timeout is pipeline-aware (Issue 2 resilience): a
         // peer with N outstanding requests legitimately answers the LAST
         // request after every earlier one has been served. Using a flat
@@ -4133,52 +4140,24 @@ impl TorrentSession {
             .request_timeout_ms
             .max(1_000)
             .saturating_add(self.cfg.request_pipeline as u64 * PIPELINE_TIMEOUT_GRACE_MS);
-        let stale: Vec<(u32, u16)> = self
-            .requested_at
-            .iter()
-            .filter(|(_, t)| now.saturating_sub(**t) >= effective_timeout)
-            .map(|((p, b), _)| (*p, *b))
-            .collect();
-        if stale.is_empty() {
-            return;
-        }
         let mut to_ban: Vec<ConnId> = Vec::new();
-        for (piece, block) in stale {
-            let Some(reqs) = self.requested_by.get(&(piece, block)) else {
+        for (block, conn) in self.requests.expired(now, effective_timeout) {
+            let Some((length, empty)) = self.requests.remove_peer_request(block, conn) else {
                 continue;
             };
-            let begin = (block as u32) * BLOCK_LEN;
-            let len = self
-                .torrent
-                .as_ref()
-                .and_then(|t| t.piece_info(piece).ok())
-                .map(|pi| core::cmp::min(BLOCK_LEN, pi.len - begin))
-                .unwrap_or(BLOCK_LEN);
-            let conns: Vec<ConnId> = reqs.clone();
-            for &c in &conns {
-                if let Some(p) = self.peers.get_mut(&c) {
-                    p.send(&Message::Cancel {
-                        index: piece,
-                        begin,
-                        length: len,
-                    });
-                    p.requests_in_flight = p.requests_in_flight.saturating_sub(1);
-                    // `requests_timed_out` is reset to 0 whenever the peer
-                    // delivers ANY block, so this counter is strictly
-                    // "consecutive timeouts with zero delivery in between".
-                    p.requests_timed_out = p.requests_timed_out.saturating_add(1);
-                    if p.requests_timed_out >= max_timeouts {
-                        to_ban.push(c);
-                    }
-                }
-                ctx.cache.inflight_dec();
+            self.release_request_slot(conn, ctx.cache, Some(&Self::cancel_message(block, length)));
+            if empty {
+                self.pieces.clear_request(block.0, block.1);
             }
-            self.requested_by.remove(&(piece, block));
-            self.requested_at.remove(&(piece, block));
-            self.pieces
-                .clear_block_requested(piece, block, self.block_count(piece));
+            if let Some(peer) = self.peers.get_mut(&conn) {
+                peer.requests_timed_out = peer.requests_timed_out.saturating_add(1);
+                if peer.requests_timed_out >= max_timeouts {
+                    to_ban.push(conn);
+                }
+            }
         }
-        // Disconnect + blacklist repeat offenders (dedup by conn id).
+        // Apply bans after releasing expired requests so disconnects can
+        // safely remove the rest of each peer's pipeline.
         to_ban.sort_unstable();
         to_ban.dedup();
         for c in to_ban {
@@ -4264,9 +4243,9 @@ impl TorrentSession {
         if self.pieces.is_have(index)
             || self.piece_priorities[index as usize] == 0
             || !(first_block..=last_block).all(|b| {
-                self.requested_by
-                    .get(&(index, b as u16))
-                    .is_some_and(|peers| peers.contains(&conn))
+                self.requests
+                    .get((index, b as u16))
+                    .is_some_and(|request| request.contains(conn))
             })
         {
             self.discarded_bytes = self.discarded_bytes.saturating_add(blen as u64);
@@ -4277,25 +4256,7 @@ impl TorrentSession {
         // duplicates) are cancelled. Each resolved request releases one
         // global in-flight slot (mechanism 3).
         for b in first_block..=last_block {
-            let b = b as u16;
-            if let Some(reqs) = self.requested_by.remove(&(index, b)) {
-                let request_start = u32::from(b) * BLOCK_LEN;
-                for c in reqs {
-                    if let Some(p) = self.peers.get_mut(&c) {
-                        p.requests_in_flight = p.requests_in_flight.saturating_sub(1);
-                        if c != conn {
-                            p.send(&Message::Cancel {
-                                index,
-                                begin: request_start,
-                                length: BLOCK_LEN.min(pi.len - request_start),
-                            });
-                        }
-                    }
-                    ctx.cache.inflight_dec();
-                }
-            }
-            self.requested_at.remove(&(index, b));
-            self.pieces.clear_block_requested(index, b, total_blocks);
+            self.finish_block_requests((index, b as u16), Some(conn), ctx.cache);
         }
         if let Some(p) = self.peers.get_mut(&conn) {
             p.last_real_at = ctx.now;
@@ -4664,40 +4625,29 @@ impl TorrentSession {
         Ok(())
     }
 
-    fn release_rejected_request<H: Host>(
+    fn release_rejected_request(
         &mut self,
         conn: ConnId,
         index: u32,
         begin: u32,
-        ctx: &'_ mut SessionCtx<'_, H>,
-    ) -> Result<()> {
-        let block = (begin / BLOCK_LEN) as u16;
-        let outstanding = self
-            .requested_by
-            .get(&(index, block))
-            .map(|reqs| reqs.contains(&conn))
-            .unwrap_or(false);
-        if !outstanding {
-            return Ok(());
+        length: u32,
+        cache: &mut DiskCache,
+    ) {
+        let Ok(block) = u16::try_from(begin / BLOCK_LEN) else {
+            return;
+        };
+        let key = (index, block);
+        if !begin.is_multiple_of(BLOCK_LEN)
+            || self.requests.get(key).is_none_or(|r| r.length != length)
+        {
+            return;
         }
-        if let Some(reqs) = self.requested_by.get_mut(&(index, block)) {
-            if let Some(pos) = reqs.iter().position(|c| *c == conn) {
-                reqs.remove(pos);
-                // One resolved (cancelled) request → one global slot back
-                // (mechanism 3).
-                ctx.cache.inflight_dec();
-            }
-            if reqs.is_empty() {
-                self.requested_by.remove(&(index, block));
-                self.requested_at.remove(&(index, block));
-                self.pieces
-                    .clear_block_requested(index, block, self.block_count(index));
+        if let Some((_, empty)) = self.requests.remove_peer_request(key, conn) {
+            self.release_request_slot(conn, cache, None);
+            if empty {
+                self.pieces.clear_request(index, block);
             }
         }
-        if let Some(p) = self.peers.get_mut(&conn) {
-            p.requests_in_flight = p.requests_in_flight.saturating_sub(1);
-        }
-        Ok(())
     }
 
     // ---------- disk helpers ----------
@@ -4906,14 +4856,9 @@ impl TorrentSession {
             return;
         }
         self.availability.resize(n, 0);
-        self.availability.fill(0);
-        for p in self.peers.values() {
-            if p.have_all {
-                for a in self.availability.iter_mut() {
-                    *a += 1;
-                }
-                continue;
-            }
+        let seeds = self.peers.values().filter(|p| p.have_all).count() as u32;
+        self.availability.fill(seeds);
+        for p in self.peers.values().filter(|p| !p.have_all) {
             let mut i = p.have.first_set();
             while let Some(b) = i {
                 if (b as usize) < n {
@@ -5659,7 +5604,7 @@ mod tests {
         assert!(s2.peers.contains_key(&1), "seed dropped during handshake");
         s2.peers.get_mut(&1).unwrap().am_interested = true;
         s2.fill_pipeline(1, &mut ctx);
-        let requested: Vec<u32> = s2.requested_by.keys().map(|(p, _)| *p).collect();
+        let requested: Vec<u32> = s2.requests.keys().map(|(p, _)| *p).collect();
         assert!(!requested.is_empty(), "pipeline must issue requests");
         assert!(
             requested.iter().all(|p| (4..8).contains(p)),
@@ -6890,11 +6835,14 @@ mod tests {
         let issued = s.peers.get(&1).unwrap().requests_in_flight;
         assert!(issued > 0);
         assert_eq!(ctx.cache.inflight_blocks(), issued as usize);
-        assert_eq!(s.requested_at.len(), issued as usize);
+        assert_eq!(s.requests.keys().count(), issued as usize);
 
         ctx.now = 1_000_000 + 6_000; // past the 5 s timeout
         s.sweep_request_timeouts(&mut ctx);
-        assert!(s.requested_at.is_empty(), "stale requests are released");
+        assert!(
+            s.requests.keys().next().is_none(),
+            "stale requests are released"
+        );
         assert_eq!(
             ctx.cache.inflight_blocks(),
             0,
@@ -6911,6 +6859,85 @@ mod tests {
         // The released blocks are pickable again → the pipeline refills.
         s.fill_pipeline(1, &mut ctx);
         assert_eq!(s.peers.get(&1).unwrap().requests_in_flight, issued);
+    }
+
+    #[test]
+    fn endgame_timeout_and_reject_release_only_the_matching_request() {
+        let mut s = TorrentSession::from_torrent(
+            single_block_torrent(),
+            SessionConfig {
+                request_pipeline: 1,
+                request_timeout_ms: 5_000,
+                use_default_trackers: false,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        let mut ctx = SessionCtx {
+            host: &mut NoopHost,
+            cache: &mut DiskCache::new(1 << 20),
+            peer_id: [7; 20],
+            port: 6881,
+            now: 1_000,
+            dht: None,
+            events: &mut Vec::new(),
+        };
+        s.start(&mut ctx).unwrap();
+        s.endgame = true;
+        attach_ready_seed(&mut s, 1, &mut ctx);
+        attach_ready_seed(&mut s, 2, &mut ctx);
+        s.fill_pipeline(1, &mut ctx);
+        ctx.now += 3_000;
+        s.fill_pipeline(2, &mut ctx);
+        assert_eq!(ctx.cache.inflight_blocks(), 2);
+
+        ctx.now = 7_000;
+        s.sweep_request_timeouts(&mut ctx);
+        assert_eq!(s.peers[&1].requests_timed_out, 1);
+        assert_eq!(s.peers[&2].requests_timed_out, 0);
+        assert_eq!(ctx.cache.inflight_blocks(), 1);
+        let request = s.requests.get((0, 0)).unwrap();
+        let len = request.length;
+        assert!(request.contains(2));
+        s.dispatch(
+            2,
+            Message::Reject {
+                index: 0,
+                begin: 1,
+                length: len,
+            },
+            &mut ctx,
+        )
+        .unwrap();
+        s.dispatch(
+            2,
+            Message::Reject {
+                index: 0,
+                begin: 0,
+                length: len - 1,
+            },
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(ctx.cache.inflight_blocks(), 1);
+        assert!(s.pieces.block_requested(0, 0));
+
+        s.dispatch(
+            2,
+            Message::Reject {
+                index: 0,
+                begin: 0,
+                length: len,
+            },
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(ctx.cache.inflight_blocks(), 0);
+        assert!(!s.pieces.block_requested(0, 0));
+        assert_eq!(s.peers[&2].requests_in_flight, 0);
+        s.sweep_request_timeouts(&mut ctx);
+        assert_eq!(s.peers[&2].requests_timed_out, 0);
     }
 
     #[test]
@@ -7033,8 +7060,7 @@ mod tests {
 
         // Deliver one requested block (16 KiB at the block's offset).
         let (piece, begin) = {
-            let reqs: Vec<(u32, u16)> = s.requested_at.keys().copied().collect();
-            let (p, b) = reqs[0];
+            let &(p, b) = s.requests.keys().next().unwrap();
             (p, (b as u32) * BLOCK_LEN)
         };
         let data = vec![0xABu8; BLOCK_LEN as usize];

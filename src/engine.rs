@@ -9,7 +9,7 @@ use crate::disk_cache::DiskCache;
 use crate::error::{Error, Result};
 use crate::magnet::Magnet;
 use crate::metainfo::{InfoHash, Torrent};
-use crate::monitoring::DiscoverySource;
+use crate::monitoring::{DiscoverySource, FailureCategory};
 use crate::platform::{ConnId, Host, LogLevel, NetAddr};
 use crate::portmap::{PortMapConfig, PortMapManager, PortMapPhase};
 use crate::ratelimit::TokenBucket;
@@ -159,6 +159,7 @@ pub struct Engine<H: Host> {
     cache: DiskCache,
     dht: Option<Dht>,
     events: Vec<EngineEvent>,
+    last_dht_node_count: Option<usize>,
     udp_open: bool,
     /// A UDP open attempt failed; DHT/UDP-trackers have been disabled.
     udp_failed: bool,
@@ -336,6 +337,7 @@ impl<H: Host> Engine<H> {
             cfg,
             dht,
             events: Vec::new(),
+            last_dht_node_count: None,
             udp_open: false,
             udp_failed: false,
             last_bootstrap_at: 0,
@@ -465,16 +467,7 @@ impl<H: Host> Engine<H> {
     pub fn start(&mut self, hash: &InfoHash) -> Result<()> {
         let now = self.host.now_ms();
         self.start_udp_if_needed(now);
-        let mut ctx = SessionCtx {
-            host: &mut self.host,
-            cache: &mut self.cache,
-            peer_id: self.peer_id,
-            port: self.cfg.listen_port,
-            now,
-            dht: self.dht.as_mut(),
-            events: &mut self.events,
-        };
-        let s = self.sessions.get_mut(hash).ok_or(Error::NotFound)?;
+        let (s, mut ctx) = self.session_context(hash, now).ok_or(Error::NotFound)?;
         s.start(&mut ctx)?;
         // LSD presence is announced by `announce_lsd` on the next tick: the
         // active-set-change burst fires immediately when this torrent enters
@@ -571,16 +564,7 @@ impl<H: Host> Engine<H> {
     /// Pause a torrent.
     pub fn pause(&mut self, hash: &InfoHash) {
         let now = self.host.now_ms();
-        let mut ctx = SessionCtx {
-            host: &mut self.host,
-            cache: &mut self.cache,
-            peer_id: self.peer_id,
-            port: self.cfg.listen_port,
-            now,
-            dht: self.dht.as_mut(),
-            events: &mut self.events,
-        };
-        if let Some(s) = self.sessions.get_mut(hash) {
+        if let Some((s, mut ctx)) = self.session_context(hash, now) {
             s.pause(&mut ctx);
         }
     }
@@ -588,16 +572,7 @@ impl<H: Host> Engine<H> {
     /// Resume a paused torrent.
     pub fn resume(&mut self, hash: &InfoHash) {
         let now = self.host.now_ms();
-        let mut ctx = SessionCtx {
-            host: &mut self.host,
-            cache: &mut self.cache,
-            peer_id: self.peer_id,
-            port: self.cfg.listen_port,
-            now,
-            dht: self.dht.as_mut(),
-            events: &mut self.events,
-        };
-        if let Some(s) = self.sessions.get_mut(hash) {
+        if let Some((s, mut ctx)) = self.session_context(hash, now) {
             s.resume(&mut ctx);
         }
     }
@@ -605,19 +580,8 @@ impl<H: Host> Engine<H> {
     /// Stop and remove a torrent.
     pub fn remove_torrent(&mut self, hash: &InfoHash) -> Result<()> {
         let now = self.host.now_ms();
-        let mut ctx = SessionCtx {
-            host: &mut self.host,
-            cache: &mut self.cache,
-            peer_id: self.peer_id,
-            port: self.cfg.listen_port,
-            now,
-            dht: self.dht.as_mut(),
-            events: &mut self.events,
-        };
-        self.sessions
-            .get_mut(hash)
-            .ok_or(Error::NotFound)?
-            .stop(&mut ctx)?;
+        let (session, mut ctx) = self.session_context(hash, now).ok_or(Error::NotFound)?;
+        session.stop(&mut ctx)?;
         self.sessions.remove(hash);
         #[cfg(feature = "libp2p")]
         self.untrack_libp2p(hash);
@@ -643,18 +607,8 @@ impl<H: Host> Engine<H> {
     /// A host must implement `disk_open_read`. `WouldBlock` means outstanding hash jobs must finish first.
     pub fn recheck(&mut self, hash: &InfoHash) -> Result<u32> {
         let now = self.host.now_ms();
-        self.sessions
-            .get_mut(hash)
-            .ok_or(Error::NotFound)?
-            .recheck(&mut SessionCtx {
-                host: &mut self.host,
-                cache: &mut self.cache,
-                peer_id: self.peer_id,
-                port: self.cfg.listen_port,
-                now,
-                dht: self.dht.as_mut(),
-                events: &mut self.events,
-            })
+        let (session, mut ctx) = self.session_context(hash, now).ok_or(Error::NotFound)?;
+        session.recheck(&mut ctx)
     }
 
     /// Current state of a loaded torrent, including a failed run.
@@ -1297,9 +1251,12 @@ impl<H: Host> Engine<H> {
         }
         // LSD (BEP-14): announce one active torrent to the LAN per minute.
         self.announce_lsd(now);
-        if let Some(dht) = self.dht.as_ref() {
-            self.events
-                .push(EngineEvent::DhtNodeCount(dht.table().size()));
+        let node_count = self.dht.as_ref().map(|dht| dht.table().size());
+        if node_count != self.last_dht_node_count {
+            self.last_dht_node_count = node_count;
+            if let Some(count) = node_count {
+                self.events.push(EngineEvent::DhtNodeCount(count));
+            }
         }
         io_result
     }
@@ -1591,16 +1548,7 @@ impl<H: Host> Engine<H> {
                     Some(c) => c,
                     None => continue,
                 };
-                let ctx = SessionCtx {
-                    host: &mut self.host,
-                    cache: &mut self.cache,
-                    peer_id: self.peer_id,
-                    port: self.cfg.listen_port,
-                    now,
-                    dht: self.dht.as_mut(),
-                    events: &mut self.events,
-                };
-                match client.pump(ctx.host, conn, now) {
+                match client.pump(&mut self.host, conn, now) {
                     Ok(SocksStatus::Done) => Drive::Done,
                     Ok(SocksStatus::InProgress) => {
                         if client.timed_out(now) {
@@ -1656,13 +1604,15 @@ impl<H: Host> Engine<H> {
         }
     }
 
-    /// Read available data for one session-owned connection and dispatch it.
-    fn pump_connection(&mut self, conn: ConnId, hash: InfoHash, now: u64) {
-        if self.sessions[&hash].peers.get(&conn).is_some_and(|p| {
-            p.phase == crate::swarm::PeerPhase::Handshake
-                && now.saturating_sub(p.connected_at) > self.cfg.connect_timeout_ms
-        }) {
-            let mut ctx = SessionCtx {
+    fn session_context(
+        &mut self,
+        hash: &InfoHash,
+        now: u64,
+    ) -> Option<(&mut TorrentSession, SessionCtx<'_, H>)> {
+        let session = self.sessions.get_mut(hash)?;
+        Some((
+            session,
+            SessionCtx {
                 host: &mut self.host,
                 cache: &mut self.cache,
                 peer_id: self.peer_id,
@@ -1670,75 +1620,50 @@ impl<H: Host> Engine<H> {
                 now,
                 dht: self.dht.as_mut(),
                 events: &mut self.events,
-            };
-            self.sessions.get_mut(&hash).unwrap().drop_peer(
-                conn,
-                crate::monitoring::FailureCategory::Timeout,
-                &mut ctx,
-            );
+            },
+        ))
+    }
+
+    /// Read a bounded batch for one session-owned connection.
+    fn pump_connection(&mut self, conn: ConnId, hash: InfoHash, now: u64) {
+        const MAX_READS: usize = 64;
+        let Some(peer) = self.sessions.get(&hash).and_then(|s| s.peers.get(&conn)) else {
+            return;
+        };
+        let handshaking = peer.phase == crate::swarm::PeerPhase::Handshake;
+        if handshaking && now.saturating_sub(peer.connected_at) > self.cfg.connect_timeout_ms {
+            if let Some((session, mut ctx)) = self.session_context(&hash, now) {
+                session.drop_peer(conn, FailureCategory::Timeout, &mut ctx);
+            }
             return;
         }
         let mut recv_buf = [0u8; 16 * 1024];
-        loop {
-            match self.stream_recv(conn, &mut recv_buf) {
-                Ok(0) => {
-                    let mut ctx = SessionCtx {
-                        host: &mut self.host,
-                        cache: &mut self.cache,
-                        peer_id: self.peer_id,
-                        port: self.cfg.listen_port,
-                        now,
-                        dht: self.dht.as_mut(),
-                        events: &mut self.events,
-                    };
-                    if let Some(s) = self.sessions.get_mut(&hash) {
-                        let category = if s
+        for _ in 0..MAX_READS {
+            let result = self.stream_recv(conn, &mut recv_buf);
+            if result == Err(Error::WouldBlock) {
+                break;
+            }
+            let Some((session, mut ctx)) = self.session_context(&hash, now) else {
+                return;
+            };
+            match result {
+                Ok(n) if n != 0 => session.on_data(conn, &recv_buf[..n], &mut ctx),
+                result => {
+                    let closed = result.is_ok()
+                        && session
                             .peers
                             .get(&conn)
-                            .is_some_and(|p| p.phase == crate::swarm::PeerPhase::Handshake)
-                        {
-                            crate::monitoring::FailureCategory::Unreachable
-                        } else {
-                            crate::monitoring::FailureCategory::Closed
-                        };
-                        s.drop_peer(conn, category, &mut ctx);
-                    }
-                    return;
-                }
-                Ok(n) => {
-                    let mut ctx = SessionCtx {
-                        host: &mut self.host,
-                        cache: &mut self.cache,
-                        peer_id: self.peer_id,
-                        port: self.cfg.listen_port,
-                        now,
-                        dht: self.dht.as_mut(),
-                        events: &mut self.events,
+                            .is_some_and(|p| p.phase != crate::swarm::PeerPhase::Handshake);
+                    let category = if closed {
+                        FailureCategory::Closed
+                    } else {
+                        FailureCategory::Unreachable
                     };
-                    if let Some(s) = self.sessions.get_mut(&hash) {
-                        s.on_data(conn, &recv_buf[..n], &mut ctx);
-                    }
+                    session.drop_peer(conn, category, &mut ctx);
                 }
-                Err(Error::WouldBlock) => break,
-                Err(_) => {
-                    let mut ctx = SessionCtx {
-                        host: &mut self.host,
-                        cache: &mut self.cache,
-                        peer_id: self.peer_id,
-                        port: self.cfg.listen_port,
-                        now,
-                        dht: self.dht.as_mut(),
-                        events: &mut self.events,
-                    };
-                    if let Some(s) = self.sessions.get_mut(&hash) {
-                        s.drop_peer(
-                            conn,
-                            crate::monitoring::FailureCategory::Unreachable,
-                            &mut ctx,
-                        );
-                    }
-                    return;
-                }
+            }
+            if !session.peers.contains_key(&conn) {
+                break;
             }
         }
     }
@@ -1787,7 +1712,7 @@ impl<H: Host> Engine<H> {
                 (result, take)
             };
             match result {
-                Ok(n) => {
+                Ok(n) if n <= requested => {
                     sent += n;
                     if let Some(s) = self.sessions.get_mut(&hash) {
                         s.tick_up_allowance = s.tick_up_allowance.saturating_sub(n as u64);
@@ -1799,22 +1724,9 @@ impl<H: Host> Engine<H> {
                     }
                 }
                 Err(Error::WouldBlock) => break,
-                Err(_) => {
-                    let mut ctx = SessionCtx {
-                        host: &mut self.host,
-                        cache: &mut self.cache,
-                        peer_id: self.peer_id,
-                        port: self.cfg.listen_port,
-                        now,
-                        dht: self.dht.as_mut(),
-                        events: &mut self.events,
-                    };
-                    if let Some(s) = self.sessions.get_mut(&hash) {
-                        s.drop_peer(
-                            conn,
-                            crate::monitoring::FailureCategory::Unreachable,
-                            &mut ctx,
-                        );
+                _ => {
+                    if let Some((session, mut ctx)) = self.session_context(&hash, now) {
+                        session.drop_peer(conn, FailureCategory::Unreachable, &mut ctx);
                     }
                     break;
                 }
@@ -1837,14 +1749,18 @@ impl<H: Host> Engine<H> {
 
     /// Non-blocking read from either transport (TCP host or uTP manager).
     fn stream_recv(&mut self, conn: ConnId, buf: &mut [u8]) -> Result<usize> {
-        if crate::utp::is_utp_handle(conn) {
+        let n = if crate::utp::is_utp_handle(conn) {
             if !self.utp.is_live(conn) {
                 return Ok(0); // reaped/closed → EOF
             }
             self.utp.recv(conn, buf)
         } else {
             self.host.tcp_recv(conn, buf)
+        }?;
+        if n > buf.len() {
+            return Err(Error::Io);
         }
+        Ok(n)
     }
 
     fn open_connections(&self) -> usize {
@@ -2055,7 +1971,9 @@ impl<H: Host> Engine<H> {
             budget -= 1;
             match self.host.udp_recv(&mut buf) {
                 Ok((addr, n)) => {
-                    let payload = &buf[..n];
+                    let Some(payload) = buf.get(..n) else {
+                        continue;
+                    };
                     if let Some(pm) = self.portmap.as_mut() {
                         if pm.handle_datagram(&addr, payload, now) {
                             continue;
@@ -2641,7 +2559,7 @@ pub mod engine_events {
             /// External port granted by the gateway, when known.
             external_port: Option<u16>,
         },
-        /// DHT node count changed.
+        /// Initial DHT routing table size and subsequent changes.
         DhtNodeCount(usize),
         /// A network service is unavailable or a transfer failed on storage I/O.
         Error {
@@ -2928,6 +2846,37 @@ mod tests {
             Ok(())
         }
         fn disk_close(&mut self, _id: DiskId) {}
+    }
+
+    #[test]
+    fn idle_ticks_do_not_repeat_the_dht_count() {
+        let mut engine = Engine::new(
+            LsdHost {
+                lsd_open: 0,
+                lsd_joins: 0,
+                feed: None,
+            },
+            EngineConfig {
+                lsd_enabled: false,
+                ..Default::default()
+            },
+        );
+        for _ in 0..64 {
+            engine.tick().unwrap();
+        }
+        assert_eq!(
+            engine
+                .take_events()
+                .into_iter()
+                .filter(|event| matches!(event, EngineEvent::DhtNodeCount(_)))
+                .count(),
+            1
+        );
+        engine.tick().unwrap();
+        assert!(engine
+            .take_events()
+            .into_iter()
+            .all(|event| !matches!(event, EngineEvent::DhtNodeCount(_))));
     }
 
     #[test]

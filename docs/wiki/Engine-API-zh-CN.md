@@ -59,7 +59,7 @@
 
 `flush_cache()` 成功后再持久化 `save_state()` 的结果。妥善保管快照中的签名种子。`load_state(&state, now)` 恢复 DHT 节点与回执签名身份。逐个重新添加原始来源，在停止或暂停状态下调用 `restore_torrent(hash, saved)`。引擎恢复已验证的分片，重新下载未完成的分片。完整流程见[快速开始](Getting-Started-zh-CN.md)。
 
-`EngineEvent` 标记为 `#[non_exhaustive]`，匹配时须保留通配分支。网络事件包括 `PeerConnected`、`PeerBanned`、`TrackerAnnounced`、`PortMapping` 和 `DhtNodeCount`。传输事件包括 `MetadataComplete`、`MetadataFailed`、`PieceVerified`、`HashFailure` 和 `TorrentComplete`。
+`EngineEvent` 标记为 `#[non_exhaustive]`，匹配时须保留通配分支。网络事件包括 `PeerConnected`、`PeerBanned`、`TrackerAnnounced`、`PortMapping` 和 `DhtNodeCount`，其中 `DhtNodeCount` 报告初始路由表节点数及后续变化。传输事件包括 `MetadataComplete`、`MetadataFailed`、`PieceVerified`、`HashFailure` 和 `TorrentComplete`。
 
 元数据哈希不匹配时，任务会轮换可用节点，重新请求首块。连续五次不匹配后，任务关闭连接并发出 `MetadataFailed`。再次调用 `start` 可重置重试次数。如果收到的数据与链接哈希一致，但无法解析为种子元数据，`start` 会返回 `Error::MetaInfo`，此时应核对来源链接。
 

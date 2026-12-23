@@ -12,6 +12,7 @@ import tempfile
 CASES = {
     'tracker_to_verified_tcp_transfer': 'candidate=',
     'concurrent_large_pieces': 'assembly_and_verify_MiB=',
+    'coalesced_have_frames': 'frames=',
 }
 
 

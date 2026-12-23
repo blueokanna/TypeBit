@@ -442,52 +442,71 @@ fn be32(b: &[u8]) -> u32 {
 #[derive(Debug)]
 pub struct MessageStream {
     buf: Vec<u8>,
+    start: usize,
     max_frame: usize,
 }
 
 impl MessageStream {
+    const RETAIN_BYTES: usize = 64 * 1024;
+
     /// Create with a frame-size cap (default 4 MiB, enough for a 16 MiB
     /// piece split into 16 KiB blocks and large bitfields).
     pub fn new() -> Self {
         MessageStream {
-            buf: Vec::with_capacity(64 * 1024),
+            buf: Vec::new(),
+            start: 0,
             max_frame: 4 * 1024 * 1024,
         }
     }
 
     /// Append incoming bytes.
     pub fn feed(&mut self, data: &[u8]) {
-        if self.buf.capacity() - self.buf.len() < data.len() {
-            self.buf.reserve(data.len());
+        if self.start != 0
+            && self.start >= self.buf.len() - self.start
+            && self.buf.capacity() - self.buf.len() < data.len()
+        {
+            self.buf.copy_within(self.start.., 0);
+            self.buf.truncate(self.buf.len() - self.start);
+            self.start = 0;
         }
         self.buf.extend_from_slice(data);
     }
 
     /// Pop the next message. `Ok(None)` = need more data.
     pub fn poll(&mut self) -> Result<Option<Message>> {
-        if self.buf.len() < 4 {
+        let available = &self.buf[self.start..];
+        if available.len() < 4 {
             return Ok(None);
         }
-        let len = be32(&self.buf[0..4]) as usize;
-        if len == 0 {
-            self.buf.drain(..4);
-            return Ok(Some(Message::KeepAlive));
-        }
+        let len = be32(&available[..4]) as usize;
         if len > self.max_frame {
             return Err(Error::TooLarge);
         }
-        if self.buf.len() < 4 + len {
+        let Some(body) = available[4..].get(..len) else {
             return Ok(None);
+        };
+        let message = match body.split_first() {
+            Some((&id, payload)) => Message::decode(id, payload),
+            None => Ok(Message::KeepAlive),
+        };
+        self.start += 4 + len;
+        let remaining = self.buf.len() - self.start;
+        if remaining == 0 {
+            self.start = 0;
+            self.buf.clear();
+            if self.buf.capacity() > Self::RETAIN_BYTES {
+                self.buf = Vec::new();
+            }
+        } else if self.buf.capacity() > Self::RETAIN_BYTES && remaining <= Self::RETAIN_BYTES / 4 {
+            self.buf = self.buf[self.start..].to_vec();
+            self.start = 0;
         }
-        let id = self.buf[4];
-        let payload = self.buf[5..4 + len].to_vec();
-        self.buf.drain(..4 + len);
-        Message::decode(id, &payload).map(Some)
+        message.map(Some)
     }
 
     /// Bytes buffered.
     pub fn buffered(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.start
     }
 
     /// Cap on a single frame.
@@ -895,6 +914,28 @@ mod tests {
             s.feed(chunk);
         }
         assert_eq!(s.poll().unwrap().unwrap(), m);
+    }
+
+    #[test]
+    fn stream_reclaims_large_frames_and_keeps_fragmented_suffix() {
+        let mut stream = MessageStream::new();
+        assert_eq!(stream.buf.capacity(), 0);
+        let frame = Message::Extended {
+            id: 7,
+            payload: vec![1; 128 * 1024],
+        };
+        let next = Message::Have(12).encode();
+        stream.feed(&frame.encode());
+        stream.feed(&next[..3]);
+        assert_eq!(stream.poll(), Ok(Some(frame)));
+        assert_eq!(stream.buffered(), 3);
+        assert!(stream.buf.capacity() <= MessageStream::RETAIN_BYTES);
+        assert_eq!(stream.poll(), Ok(None));
+        stream.feed(&next[3..]);
+        stream.feed(&Message::KeepAlive.encode());
+        assert_eq!(stream.poll(), Ok(Some(Message::Have(12))));
+        assert_eq!(stream.poll(), Ok(Some(Message::KeepAlive)));
+        assert_eq!(stream.buffered(), 0);
     }
 
     #[test]

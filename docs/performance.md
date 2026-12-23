@@ -1,5 +1,40 @@
 # Performance
 
+## TypeBit 0.1.12
+
+The baseline is `b98cdeb` with the 0.1.12 manifest, lockfile and identical fixtures. The comparison alternates build order in each pair. The harness records process peak working set, verified throughput where available, and the time of the longest receiver tick. Each transfer fixture checks the flushed destination against the source byte for byte.
+
+`coalesced_have_frames` decodes 262,144 `Have` frames fed in 16 KiB batches. Its timed interval covers parsing and frame checks. The other two fixtures exercise the standard 32 MiB tracker transfer and the four concurrent 16 MiB pieces described below.
+
+### Build with reduced compiler memory
+
+On December 23, 2026, both builds used Windows x86-64, an Intel Core i7-11850H and Rust 1.100.1. Windows ran out of commit memory when compiling with the default release profile. The first comparison used `opt-level=1`, LTO off and eight codegen units for both builds. Each fixture ran in 12 alternating pairs. The candidate predates the final adjustment to enforce the peer ban threshold after a runtime configuration change. All measured transfers finished in under 1.2 s, below the request timeout. [Raw samples](loopback-0.1.12.csv)
+
+| Workload and metric | `b98cdeb` | 0.1.12 |
+|---|---:|---:|
+| Control frames, decode time, ms | 50.45 (41.40–56.75) | 5.29 (4.60–8.13) |
+| Tracker, completion, ms | 550.12 (538.88–564.80) | 540.16 (531.53–661.72) |
+| Tracker, verified payload after first piece, MiB/s | 135.26 (129.89–140.57) | 139.03 (91.33–144.98) |
+| Tracker, peak working set, MiB | 75.54 (75.47–75.71) | 75.56 (75.43–75.78) |
+| Tracker, longest receiver tick per run, ms | 12.56 (0.93–25.27) | 13.20 (0.92–25.53) |
+| Concurrent, completion, ms | 1150.36 (1115.22–1180.84) | 1155.57 (1122.72–1187.69) |
+| Concurrent, peak working set, MiB | 27.95 (27.87–28.04) | 27.95 (27.91–28.02) |
+| Concurrent, longest receiver tick per run, ms | 20.34 (17.34–30.03) | 20.42 (15.90–44.52) |
+
+Values are medians with the observed minimum and maximum. Frame decoding took less time in all 12 pairs. The shortest decoder processes can exit between Windows working-set samples, so the decoder comparison uses elapsed time only. The tracker transfer finished sooner in 9 of 12 pairs, and its slowest run was 96.93 ms longer than the slowest baseline run. The concurrent workload finished sooner in 6 pairs. Both concurrent builds sampled 16.00 MiB of receiver assembly and verifier capacity in every run. The transfer comparisons use local TCP between two TypeBit engines.
+
+```powershell
+git worktree add --detach ../TypeBit-b98cdeb b98cdeb
+git diff b98cdeb -- Cargo.toml Cargo.lock src/engine/loopback_tests.rs | git -C ../TypeBit-b98cdeb apply -
+$env:CARGO_BUILD_JOBS = '1'
+$env:CARGO_PROFILE_RELEASE_OPT_LEVEL = '1'
+$env:CARGO_PROFILE_RELEASE_LTO = 'off'
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '8'
+foreach ($fixture in 'coalesced_have_frames', 'tracker_to_verified_tcp_transfer', 'concurrent_large_pieces') {
+    python tests/loopback_comparison.py ../TypeBit-b98cdeb --case $fixture --pairs 12
+}
+```
+
 ## Shared piece memory, 2026-12-23
 
 The baseline was `3d449c0`. Both checkouts used Rust 1.100.1, the release profile, default `simd` and `std` on Windows x86-64 with an Intel Core i7-11850H. The same [loopback fixtures](../src/engine/loopback_tests.rs) ran in alternating order.
@@ -309,4 +344,4 @@ The benchmark covered two implementations.
 `typebit::crypto::sha1_backend_name()` reports which path a process picked —
 `"sha-ni"` or `"scalar"` — so a NAS build can show it in its statistics.
 
-`Engine::recheck` scans files synchronously with one piece buffer. Its elapsed time includes disk reads and file traversal. The table covers in-memory SHA-1 throughput only. The ARM64 checks under QEMU established correctness against the scalar reference. Throughput on physical ARM64 hardware remains unmeasured.
+`Engine::recheck` scans files synchronously with a 64 KiB buffer. Its elapsed time includes disk reads and file traversal. The table covers in-memory SHA-1 throughput only. The ARM64 checks under QEMU established correctness against the scalar reference. Throughput on physical ARM64 hardware remains unmeasured.

@@ -59,7 +59,7 @@ Call `track_libp2p(hash)` per public task. An unresolved lookup discloses its ha
 
 Call `flush_cache()` successfully before storing `save_state()`. Protect the signing seed in the snapshot. `load_state(&state, now)` restores DHT contacts and the receipt identity. Re-add each source and call `restore_torrent(hash, saved)` while stopped or paused. The engine restores verified pieces and fetches incomplete pieces again. See [Getting started](Getting-Started.md) for the full sequence.
 
-`EngineEvent` is non-exhaustive. Include a wildcard arm when matching it. Network events include `PeerConnected`, `PeerBanned`, `TrackerAnnounced`, `PortMapping` and `DhtNodeCount`. Transfer events include `MetadataComplete`, `MetadataFailed`, `PieceVerified`, `HashFailure` and `TorrentComplete`.
+`EngineEvent` is non-exhaustive. Include a wildcard arm when matching it. Network events include `PeerConnected`, `PeerBanned`, `TrackerAnnounced`, `PortMapping` and `DhtNodeCount`. `DhtNodeCount` reports the initial routing table size and subsequent changes. Transfer events include `MetadataComplete`, `MetadataFailed`, `PieceVerified`, `HashFailure` and `TorrentComplete`.
 
 After a metadata hash mismatch, the session requests the first block again and rotates among available peers. Five consecutive mismatches close the connections and produce `MetadataFailed`. Calling `start` resets the retry count. If the bytes match the link hash but cannot be parsed as torrent metadata, `start` returns `Error::MetaInfo`. Check the source link in that case.
 

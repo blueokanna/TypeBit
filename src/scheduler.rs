@@ -113,6 +113,7 @@ pub struct Scheduler {
     cfg: SchedulerConfig,
     goal: ContentGoal,
     edge_pieces: u32,
+    max_availability: u32,
     /// Rarity scores for the prefix initialized by update_availability.
     rarity: Vec<u32>,
     /// Allocated only if a hash failure sets a risk flag.
@@ -126,26 +127,23 @@ pub struct Scheduler {
 impl Scheduler {
     /// Build a scheduler for a torrent, detecting the content goal.
     pub fn new(torrent: &Torrent, cfg: SchedulerConfig) -> Self {
-        let n = torrent.piece_count() as usize;
-        let goal = detect_goal(torrent);
-        let mut s = Scheduler {
-            piece_count: torrent.piece_count(),
-            cfg,
-            goal,
-            edge_pieces: Self::edge_pieces(torrent, cfg),
-            rarity: Vec::new(),
-            risk: None,
-            utility: vec![0; n],
-            frontier: -1,
-        };
-        s.recompute();
-        s
+        Self::with_goal(torrent, detect_goal(torrent), cfg)
     }
 
     /// Build with a forced goal.
     pub fn with_goal(torrent: &Torrent, goal: ContentGoal, cfg: SchedulerConfig) -> Self {
-        let mut s = Scheduler::new(torrent, cfg);
-        s.goal = goal;
+        let piece_count = torrent.piece_count();
+        let mut s = Scheduler {
+            piece_count,
+            cfg,
+            goal,
+            edge_pieces: Self::edge_pieces(torrent, cfg, piece_count),
+            max_availability: 0,
+            rarity: Vec::new(),
+            risk: None,
+            utility: vec![0; piece_count as usize],
+            frontier: -1,
+        };
         s.recompute();
         s
     }
@@ -155,25 +153,45 @@ impl Scheduler {
         self.goal
     }
 
-    fn edge_pieces(torrent: &Torrent, cfg: SchedulerConfig) -> u32 {
+    fn edge_pieces(torrent: &Torrent, cfg: SchedulerConfig, count: u32) -> u32 {
         let pl = u64::from(torrent.piece_length.max(1));
         let total = torrent.total_size.max(1);
         let edge = cfg.edge_bytes.min(total / 10).max(pl);
-        (edge / pl).min(u64::from(torrent.piece_count())) as u32
+        (edge / pl).min(u64::from(count)) as u32
     }
 
     /// Update per-piece availability counts (number of peers holding the
     /// piece). Rarity utility = (max − avail).
     pub fn update_availability(&mut self, availability: &[u32]) {
         let n = (self.piece_count as usize).min(availability.len());
-        let max_avail = availability.iter().copied().max().unwrap_or(0);
-        if n > self.rarity.len() {
-            self.rarity.resize(n, 0);
-        }
-        for (dst, &a) in self.rarity[..n].iter_mut().zip(availability) {
-            *dst = max_avail - a;
+        let (min, max) = availability
+            .iter()
+            .fold((u32::MAX, 0), |(min, max), &a| (min.min(a), max.max(a)));
+        self.max_availability = max;
+        if n == self.piece_count as usize && min == max {
+            self.rarity = Vec::new();
+        } else {
+            if n > self.rarity.len() {
+                self.rarity.resize(n, 0);
+            }
+            for (dst, &a) in self.rarity[..n].iter_mut().zip(availability) {
+                *dst = max - a;
+            }
         }
         self.recompute();
+    }
+
+    /// A single peer announced one piece. Every rarity changes only if
+    /// this updates the maximum across the swarm.
+    pub(crate) fn piece_became_available(&mut self, piece: u32, availability: &[u32]) {
+        let index = piece as usize;
+        let count = availability[index];
+        if count > self.max_availability || self.rarity.len() != self.utility.len() {
+            self.update_availability(availability);
+        } else {
+            self.rarity[index] = self.max_availability - count;
+            self.utility[index] = self.score(piece);
+        }
     }
 
     /// Mark a piece as touched by a suspicious peer (raises risk).
@@ -254,6 +272,22 @@ mod tests {
     use super::*;
     use crate::bencode::{bytes, dict, int};
     use crate::metainfo::Torrent;
+
+    #[test]
+    fn single_piece_update_matches_full_swarm_scores() {
+        let torrent = make_torrent("data.bin", 4 * 16384, 16384, 4);
+        let mut incremental = Scheduler::new(&torrent, SchedulerConfig::default());
+        let mut full = incremental.clone();
+        let mut availability = [0, 0, 0, 0];
+        for index in [0, 1, 1, 3, 0, 2, 2, 3, 1] {
+            availability[index] += 1;
+            incremental.piece_became_available(index as u32, &availability);
+            full.update_availability(&availability);
+            assert_eq!(incremental.utilities(), full.utilities());
+        }
+        full.update_availability(&[3; 4]);
+        assert!(full.rarity.is_empty());
+    }
 
     fn make_torrent(name: &str, size: u64, piece: u32, n_pieces: usize) -> Torrent {
         // build a synthetic v1 torrent; hashes don't matter for scheduling

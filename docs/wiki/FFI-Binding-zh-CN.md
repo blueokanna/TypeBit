@@ -43,7 +43,7 @@ cargo rustc --locked --release --features ffi --lib --crate-type cdylib
 | 5 | `MetadataComplete` | 哈希 |
 | 6 | `MetadataFailed` | 哈希 |
 | 7 | `TrackerAnnounced` | 哈希、节点数（4 字节） |
-| 8 | `DhtNodeCount` | 节点数（4 字节） |
+| 8 | `DhtNodeCount` | 初始节点数及后续变化（4 字节） |
 | 9 | `PeerBanned` | 哈希、IPv4 地址、端口（2 字节）、原因码（1 字节） |
 | 10 | `PortMapping` | 阶段（1 字节）、外部端口（2 字节，未知时为 0） |
 | 11 | `Error` | 错误码（1 字节）、以 NUL 结尾的详情 |

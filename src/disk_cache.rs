@@ -95,6 +95,7 @@ impl DiskCache {
     /// exists to absorb upload read amplification, not to hold the whole
     /// piece set).
     pub const CLEAN_BUDGET: u64 = 1 << 20;
+    const COALESCE_LIMIT: u64 = 1 << 20;
     /// Cap on clean entries (bounds eviction scans under pathological
     /// block-splitting).
     const CLEAN_MAX_ENTRIES: usize = 4096;
@@ -152,7 +153,11 @@ impl DiskCache {
     /// Release one resolved request (block arrived, cancelled, timed out or
     /// the peer disconnected).
     pub fn inflight_dec(&mut self) {
-        self.inflight_blocks = self.inflight_blocks.saturating_sub(1);
+        self.release_requests(1);
+    }
+
+    pub(crate) fn release_requests(&mut self, count: usize) {
+        self.inflight_blocks = self.inflight_blocks.saturating_sub(count);
     }
 
     pub(crate) fn can_reserve_piece(&self, len: u32) -> bool {
@@ -290,7 +295,8 @@ impl DiskCache {
         let end = offset.checked_add(data.len() as u64).ok_or(Error::Range)?;
         // if a single write exceeds the whole budget, bypass cache
         if data.len() as u64 > self.budget {
-            self.flush(host)?;
+            // Preserve write order on this file without draining unrelated files.
+            self.flush_disk(host, disk)?;
             self.invalidate_clean(disk, offset, end);
             host.disk_write(disk, offset, &data)?;
             self.stats.write_ops += 1;
@@ -298,12 +304,11 @@ impl DiskCache {
             return Ok(());
         }
         // make room
-        while self.used + data.len() as u64 > self.budget && !self.dirty.is_empty() {
-            let freed = self.flush_oldest(host, data.len() as u64)?;
+        let incoming = data.len() as u64;
+        if self.used > self.budget - incoming {
+            let needed = self.used - (self.budget - incoming);
+            self.flush_oldest(host, needed)?;
             self.stats.evictions += 1;
-            if freed == 0 {
-                break;
-            }
         }
         self.invalidate_clean(disk, offset, end);
         self.insert_coalesced(disk, offset, end, data);
@@ -311,13 +316,16 @@ impl DiskCache {
     }
 
     /// Coalesce `data` at `offset` into the dirty map, merging with
-    /// adjacent entries.
+    /// overlapping entries and adjacent runs up to `COALESCE_LIMIT`.
     fn insert_coalesced(&mut self, disk: DiskId, offset: u64, end: u64, data: Cow<'_, [u8]>) {
         let base = self
             .dirty
             .range((disk, 0)..=(disk, offset))
             .next_back()
-            .filter(|((_, start), bytes)| start + bytes.len() as u64 >= offset)
+            .filter(|((_, start), bytes)| {
+                let prior_end = start + bytes.len() as u64;
+                prior_end > offset || (prior_end == offset && end - start <= Self::COALESCE_LIMIT)
+            })
             .map_or(offset, |((_, start), _)| *start);
         let mut old_bytes = 0;
         let mut merged = if let Some(mut prior) = self.dirty.remove(&(disk, base)) {
@@ -330,7 +338,11 @@ impl DiskCache {
         } else {
             data.into_owned()
         };
-        while let Some((&key, _)) = self.dirty.range((disk, offset)..=(disk, end)).next() {
+        while let Some((&key, next)) = self.dirty.range((disk, offset)..=(disk, end)).next() {
+            if key.1 == end && (end - base).saturating_add(next.len() as u64) > Self::COALESCE_LIMIT
+            {
+                break;
+            }
             let next = self.dirty.remove(&key).unwrap();
             old_bytes += next.len();
             let overlap = (end - key.1).min(next.len() as u64) as usize;
@@ -779,5 +791,43 @@ pub(crate) mod tests {
         assert_eq!(host.data(b).len(), 0);
         cache.flush(&mut host).unwrap();
         assert_eq!(host.data(b).len(), 10);
+    }
+
+    #[test]
+    fn oversized_write_preserves_other_files_and_flush_order() {
+        let mut host = MemHost::new();
+        let a = host.disk_open("a").unwrap();
+        let b = host.disk_open("b").unwrap();
+        let mut cache = DiskCache::new(1 << 20);
+        cache.write(&mut host, a, 0, b"old suffix").unwrap();
+        cache.write(&mut host, b, 0, b"pending").unwrap();
+        host.fail_writes_to = Some(b);
+        let payload = vec![7; (1 << 20) + 1];
+        cache.write(&mut host, a, 3, &payload).unwrap();
+        assert_eq!(&host.data(a)[..3], b"old");
+        assert_eq!(&host.data(a)[3..], payload);
+        assert_eq!(cache.dirty_bytes(b), 7);
+        assert_eq!(cache.flush(&mut host), Err(E::Io));
+        host.fail_writes_to = None;
+        cache.flush(&mut host).unwrap();
+        assert_eq!(host.data(b), b"pending");
+    }
+
+    #[test]
+    fn coalescing_stops_at_the_adjacent_run_limit() {
+        let mut host = MemHost::new();
+        let disk = host.disk_open("file").unwrap();
+        let limit = DiskCache::COALESCE_LIMIT;
+        let mut cache = DiskCache::new(2 * limit);
+        let data = vec![1; limit as usize];
+        cache.write(&mut host, disk, limit, &data).unwrap();
+        cache.write(&mut host, disk, 0, &data).unwrap();
+        assert_eq!(cache.dirty_entries(), 2);
+        cache.write(&mut host, disk, limit - 1, b"xy").unwrap();
+        cache.flush(&mut host).unwrap();
+        assert_eq!(
+            &host.data(disk)[limit as usize - 1..limit as usize + 1],
+            b"xy"
+        );
     }
 }

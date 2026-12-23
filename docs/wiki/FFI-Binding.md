@@ -43,7 +43,7 @@ The first byte identifies the event. Integers use big-endian order. Each hash oc
 | 5 | `MetadataComplete` | Hash |
 | 6 | `MetadataFailed` | Hash |
 | 7 | `TrackerAnnounced` | Hash, peer count (4 bytes) |
-| 8 | `DhtNodeCount` | Node count (4 bytes) |
+| 8 | `DhtNodeCount` | Initial node count and subsequent changes (4 bytes) |
 | 9 | `PeerBanned` | Hash, IPv4, port (2 bytes), reason (1 byte) |
 | 10 | `PortMapping` | Phase (1 byte), external port (2 bytes, 0 if unknown) |
 | 11 | `Error` | Code (1 byte), NUL-terminated detail |

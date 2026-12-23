@@ -2,9 +2,9 @@
 
 [简体中文](README.zh-CN.md) · [Getting started](docs/wiki/Getting-Started.md) · [Engine API](docs/wiki/Engine-API.md) · [Transfer formats](docs/wiki/Supported-Formats.md) · [Documentation](docs/wiki/Home.md) · [License](LICENSE)
 
-TypeBit is an embeddable Rust engine for downloading, verifying and seeding BitTorrent v1, v2 and hybrid torrents. A `typebit://` link identifies a swarm by its full info hash. Applications can discover providers through a separate libp2p network and exchange metadata and pieces with ordinary BitTorrent peers.
+TypeBit is a Rust library for downloading, verifying, and seeding BitTorrent v1, v2, and hybrid torrents. It accepts `typebit://` links keyed by the full info hash. Optional libp2p discovery finds providers that serve metadata and pieces over the standard BitTorrent wire protocol.
 
-The application owns the event loop. `Engine<H>` coordinates peer sessions, file selection, rate limits, verification and disk caching. The [`Host`](src/platform.rs) trait supplies networking, storage, clocks and entropy. The core requires Rust 1.95 and `alloc`.
+`Engine<H>` owns the transfer state. The application drives it through `tick` and supplies network and storage operations, monotonic time, and entropy through `Host`. This guide covers version 0.1.12. The minimum supported Rust version is 1.95. [Host interface](src/platform.rs)
 
 ## Build
 
@@ -16,14 +16,16 @@ The application owns the event loop. `Engine<H>` coordinates peer sessions, file
 | `libp2p` | Includes `std` and adds TypeBit provider discovery over TCP, Noise, Yamux, Identify and Kademlia |
 | `ffi` | Includes `std` and exposes the [C ABI](docs/wiki/FFI-Binding.md) with host callbacks and a [C/C++ header](include/typebit.h) |
 
-For a checkout next to the application, use a path dependency to build the code documented here.
+To build from an adjacent source checkout, add the library as a path dependency.
 
 ```toml
 [dependencies]
 typebit = { path = "../TypeBit", features = ["std"] }
 ```
 
-The core uses NextJson for JSON, rustbinary for binary state and receipts, tzcraft for time and Courierust for HTTP types. `std` adds socket2 and RecurseX and enables the Courierust client. `StdHost::new()` uses system DNS. `StdHost::with_resolver(resolver)` uses the supplied RecurseX resolver exclusively for engine lookups such as BEP-5 routers and UDP trackers. HTTP clients and external programs resolve names independently. The libp2p and Tokio dependency trees are optional.
+NextJson and rustbinary handle persisted data. Courierust supplies HTTP types and the `std` HTTP client. The manifest specifies dependency versions. [Cargo manifest](Cargo.toml)
+
+`StdHost` uses system DNS by default. `StdHost::with_resolver` routes BEP-5 bootstrap and UDP tracker lookups through a supplied RecurseX resolver. HTTP clients and external programs use their own resolvers. [Host configuration](docs/wiki/Implementing-a-Host.md)
 
 ## Sources
 
@@ -57,38 +59,35 @@ TypeBit links omit the built-in tracker list. Explicit trackers and application-
 
 ## Distributed discovery
 
-Enable the `libp2p` feature and call `enable_libp2p(DiscoveryConfig)` inside a Tokio runtime with I/O and time enabled. Keep the runtime running while polling the engine. The [three-node transfer test](src/engine/loopback_tests.rs) exercises the following topology on loopback.
+Enable the `libp2p` feature and call `enable_libp2p(DiscoveryConfig)` inside a Tokio runtime with I/O and time enabled. Keep the runtime running while polling the engine.
 
-1. **Router** — Start with `engine::discovery::DiscoveryConfig::new(listen)` on a separate TCP socket. The first router can have an empty bootstrap list. After the listener binds, distribute its `peer_id()` and reachable address. Persist `identity` separately for a stable `PeerId` across restarts.
-2. **Provider** — Put the router's `(PeerId, SocketAddr)` in `bootstrap`. For a wildcard listener or port mapping, set `external` to the reachable libp2p socket. The advertised BitTorrent port must also be reachable on the same IP. Call `track_libp2p(&hash)` for the active public torrent. Publication requires verified data and a nonzero BitTorrent port.
-3. **Receiver** — Configure the router, add the bare link, start it and call `track_libp2p(&hash)`. The `/typebit/kad/1.0.0` network indexes the full binary info hash. A provider ID leads to a Noise-authenticated connection. The engine combines its remote IP with the BitTorrent port reported by Identify and queues a normal peer handshake.
+1. **Router.** Use a separate TCP listener. The first router can have an empty bootstrap list. Distribute its stable `PeerId` and reachable address to the other nodes.
+2. **Provider.** Set the router's `(PeerId, SocketAddr)` in `bootstrap` and call `track_libp2p(&hash)` for a public task. Provider records require verified data and a reachable BitTorrent port. For wildcard or mapped listeners, set `external` to the reachable libp2p address.
+3. **Receiver.** Use the same bootstrap network, add the bare link, start the task, and subscribe with `track_libp2p(&hash)`. The engine takes the IP from the Noise-authenticated connection and the BitTorrent port from Identify.
 
-The libp2p network is independent of BEP-5 and Kubo. Noise protects discovery traffic. BitTorrent payloads use their own transport and piece checks. Proxy mode disables libp2p. Known private torrents cannot be registered. A lookup for an unresolved link discloses its hash before the private flag is known. For private content, supply the original `.torrent` before starting discovery. `untrack_libp2p` stops local queries and publication. Remote provider records expire after ten minutes.
+Discovery runs on `/typebit/kad/1.0.0`. Noise protects the discovery connection. Peer traffic uses BitTorrent framing and piece verification. Proxy mode disables libp2p. Private torrents cannot register, and a lookup for an unresolved link discloses the hash before the private flag is available. Remote records expire after ten minutes. [Discovery API and lifecycle](docs/wiki/Engine-API.md#provider-discovery)
 
 ## Resource limits
 
 - `cache_bytes` defaults to 256 MiB, with a 1 MiB minimum. It controls the write cache and provides a separate, shared budget for pieces being downloaded or verified across the engine. One piece larger than the budget can advance alongside regular pieces. A paused task releases incomplete data, and a piece with no new bytes for two minutes releases its reservation.
 - Peer and Web Seed blocks use the same assembly buffer. A single 16 KiB block in a 64 MiB piece still occupies only 16 KiB of payload capacity. For pieces at least 1 MiB long, the engine moves to one contiguous allocation once sparse storage reaches one eighth of the piece size. Verification reuses that buffer. Local `recheck` scans with a 64 KiB read buffer and retains only the current hash state.
-- Verified pieces that fit in one file can transfer their buffers to the write cache and the 1 MiB read cache. `Engine::stats()` reports `assembly_bytes`, `verification_bytes` and cache usage separately. These counters exclude allocator overhead, protocol state and other process memory.
+- Verified pieces that fit in one file can transfer their buffers to the write cache and the 1 MiB read cache. The peer decoder allocates on receipt, reads frames from its buffer in place, and releases large buffers after use. Each block's request record holds its wire length and a timestamp for each peer. Single-peer requests fit in the record itself.
+- The engine reads at most 64 batches of up to 16 KiB per established peer per `tick`. Incoming wire frames are capped at 4 MiB. Metadata is assembled separately from BEP-9 pieces and may reach 64 MiB.
+- `Engine::stats()` reports assembly and verifier buffer capacities separately from disk cache usage. Process memory also includes protocol state, metadata, sockets, and allocator overhead.
 - The engine limits queued, running and completed verification jobs to two per worker and a combined payload capacity of `cache_bytes` clamped to 1–64 MiB. It verifies overflow inline. Direct callers of `VerifyPool::submit` must handle `Result<(), VerifyJob>` and retain rejected work.
 - `StdHost` starts up to four web seed workers on demand. The limit of 16 outstanding ranges includes completed responses awaiting collection. A full queue defers submission without consuming the download allowance. Disk operations and explicit synchronous host calls run on the caller's thread.
 
-## Integration changes
+## API and verification
 
-- Rust callers matching `DiscoverySource` exhaustively need a `Libp2p` arm. `SwarmReport` adds `libp2p`, which defaults to zero counts when decoding older reports. Apply saved state to stopped or paused tasks.
-- C callers should check `typebit_engine_resume` for failed or missing tasks. On `FFI_BUFFER_TOO_SMALL` (−5), retry `typebit_engine_take_event` with a larger buffer. The event stays queued.
-
-The [published API reference](https://docs.rs/typebit) follows the crates.io release. To generate the reference for this checkout, run `cargo doc --locked --all-features --no-deps`.
-
-## Verification
+Rust signatures, C layouts, and saved-state formats remain compatible with 0.1.11. `DhtNodeCount` reports the initial count and subsequent changes. On `FFI_BUFFER_TOO_SMALL` (−5), retry `typebit_engine_take_event` with a larger buffer. The event stays queued. [Engine API](docs/wiki/Engine-API.md) · [C ABI](docs/wiki/FFI-Binding.md)
 
 ```sh
 cargo test --locked --no-default-features
 cargo test --locked --all-features
 cargo clippy --locked --all-features --all-targets -- -D warnings
-cargo test --locked --release --features std --lib tracker_to_verified_tcp_transfer -- --ignored --nocapture
+cargo doc --locked --all-features --no-deps
 ```
 
-The release measurement uses a 32 MiB loopback transfer and checks the flushed file byte for byte. See [performance methodology](docs/performance.md) and [external test prerequisites](docs/wiki/Supported-Formats.md) for reproducible runs. External clients and public network checks are opt-in.
+The performance report records loopback workloads, raw measurements, and reproduction commands. External client tests require separate executables. [Performance](docs/performance.md) · [Interoperability](docs/wiki/Supported-Formats.md#reproduction)
 
 Licensed under the [PolyForm Perimeter License 1.0.0](LICENSE).

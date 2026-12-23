@@ -544,6 +544,27 @@ fn tracker_to_verified_tcp_transfer() {
 }
 
 #[test]
+#[ignore = "release measurement of wire decoding"]
+fn coalesced_have_frames() {
+    const FRAMES: usize = 262_144;
+    let input = Message::Have(37).encode().repeat(FRAMES);
+    let mut stream = crate::wire::MessageStream::new();
+    let start = Instant::now();
+    let mut decoded = 0;
+    for chunk in input.chunks(16 * 1024) {
+        stream.feed(chunk);
+        while let Some(message) = stream.poll().unwrap() {
+            assert_eq!(message, Message::Have(37));
+            decoded += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(decoded, FRAMES);
+    assert_eq!(stream.buffered(), 0);
+    println!("frames={decoded} complete={elapsed:?}");
+}
+
+#[test]
 #[ignore = "wall-clock and process memory measurement; run in release mode"]
 fn concurrent_large_pieces() {
     const PIECE: u32 = 16 << 20;
